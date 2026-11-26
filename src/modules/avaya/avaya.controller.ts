@@ -569,10 +569,11 @@ export class AvayaController {
   /**
    * Get Available Transfer & Consult Targets
    * Lists parent supervisor, other supervisors, and fellow CCE agents who:
-   * 1. Have a valid telephony extension
+   * 1. Have a valid telephony extension and agentId
    * 2. Are actively logged in (lastLogin within 24h and not logged out)
    * 3. Are NOT on break (isBreak is false)
    * 4. Are NOT currently busy on another active call
+   * 5. Are in READY_FREE state in Avaya
    */
   static getTransferTargets = asyncHandler(async (req: Request, res: Response) => {
     const user = req.user as any;
@@ -595,7 +596,7 @@ export class AvayaController {
     );
 
     // 3. Query active users who:
-    // - Have an extension configured
+    // - Have an extension and agentId configured
     // - Are not on break (isBreak: false)
     // - Logged in within the last 24 hours
     // - Have NOT logged out since last login (adminLogout < lastLogin)
@@ -605,6 +606,7 @@ export class AvayaController {
       _id: { $ne: currentUserId },
       status: 'ACTIVE',
       'cceConfig.extension': { $exists: true, $nin: ['', null] },
+      'cceConfig.agentId': { $exists: true, $nin: ['', null] },
       isBreak: { $ne: true },
       lastLogin: { $exists: true, $ne: null, $gte: twentyFourHoursAgo },
       $or: [
@@ -623,10 +625,8 @@ export class AvayaController {
       io = getIO();
     } catch (e) {}
 
-    let parentSupervisor: any = null;
-    const supervisors: any[] = [];
-    const cces: any[] = [];
-    const all: any[] = [];
+    // First filter out users who are on break, logged out, busy in call, or offline
+    const eligibleCandidates: Array<{ user: any; isLiveOnline: boolean }> = [];
 
     for (const u of candidateUsers) {
       const uId = u._id.toString();
@@ -659,6 +659,41 @@ export class AvayaController {
         continue;
       }
 
+      eligibleCandidates.push({ user: u, isLiveOnline });
+    }
+
+    // Check Avaya state in parallel for eligible candidates
+    const avayaResults = await Promise.allSettled(
+      eligibleCandidates.map(async ({ user: candUser }) => {
+        const agentId = candUser.cceConfig?.agentId;
+        if (!agentId) return null;
+        try {
+          return await AvayaService.getAgentStatus(agentId, { timeout: 4000 });
+        } catch (e) {
+          return null;
+        }
+      })
+    );
+
+    let parentSupervisor: any = null;
+    const supervisors: any[] = [];
+    const cces: any[] = [];
+    const all: any[] = [];
+
+    for (let i = 0; i < eligibleCandidates.length; i++) {
+      const { user: u, isLiveOnline } = eligibleCandidates[i];
+      const avayaRes = avayaResults[i];
+      const avayaStatus = avayaRes.status === 'fulfilled' ? avayaRes.value : null;
+
+      const avayaState = avayaStatus?.state || avayaStatus?.data?.state;
+      const isLoggedIn = avayaStatus?.isLoggedIn ?? avayaStatus?.data?.isLoggedIn;
+
+      // Only show agents whose Avaya status is READY_FREE
+      if (avayaState !== 'READY_FREE' || isLoggedIn === false) {
+        continue;
+      }
+
+      const uId = u._id.toString();
       const isSuper = (u.roles as any[])?.some(
         (r: any) => r.level?.toLowerCase() === 'supervisor' || r.designationEnglish?.toLowerCase().includes('supervisor')
       );
@@ -676,6 +711,7 @@ export class AvayaController {
         extension: u.cceConfig?.extension,
         agentId: u.cceConfig?.agentId,
         status: 'AVAILABLE',
+        avayaStatus,
         isBreak: false,
         isOnline: isLiveOnline,
         isSupervisor: isSuper,

@@ -122,8 +122,10 @@ export class AvayaService {
   }
 
   // 8. Find where a specific Agent is Logged In
-  static async getAgentStatus(agentId: string) {
-    const response = await axios.get(`${AVAYA_BASE_URL}/agent/${agentId}/status`);
+  static async getAgentStatus(agentId: string, options: { timeout?: number } = {}) {
+    const response = await axios.get(`${AVAYA_BASE_URL}/agent/${agentId}/status`, {
+      timeout: options.timeout || 5000,
+    });
     return response.data;
   }
 
