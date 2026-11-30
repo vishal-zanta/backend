@@ -47,6 +47,170 @@ import { WorkflowLevel } from "../workflowLevel/workflowLevel.model.js";
 import { Call } from "../call/call.model.js";
 import { Email } from "../email/email.model.js";
 
+export interface DashboardDateRange {
+  currentStart: Date;
+  currentEnd: Date;
+  lastStart: Date | null;
+  lastEnd: Date | null;
+  hasPreviousPeriod: boolean;
+  formatStr: string;
+  filterName: string;
+}
+
+export function resolveDashboardDateRange(query: {
+  filter?: any;
+  period?: any;
+  fromDate?: any;
+  toDate?: any;
+  startDate?: any;
+  endDate?: any;
+}): DashboardDateRange {
+  const fromStr = (query.fromDate || query.startDate || "").toString().trim();
+  const toStr = (query.toDate || query.endDate || "").toString().trim();
+  const rawFilter = (query.filter || query.period || "").toString().trim().toLowerCase();
+
+  const now = new Date();
+
+  // If custom date range is provided
+  if (fromStr || toStr || rawFilter === "custom") {
+    if (fromStr && !moment(fromStr, ["YYYY-MM-DD", "YYYY/MM/DD", moment.ISO_8601], true).isValid()) {
+      throw new ApiError({
+        status: 400,
+        message: "Invalid fromDate format. Expected YYYY-MM-DD",
+      });
+    }
+
+    if (toStr && !moment(toStr, ["YYYY-MM-DD", "YYYY/MM/DD", moment.ISO_8601], true).isValid()) {
+      throw new ApiError({
+        status: 400,
+        message: "Invalid toDate format. Expected YYYY-MM-DD",
+      });
+    }
+
+    const fromMom = fromStr
+      ? moment(fromStr).startOf("day")
+      : moment().subtract(7, "days").startOf("day");
+    const toMom = toStr
+      ? moment(toStr).endOf("day")
+      : moment().endOf("day");
+
+    if (fromMom.isAfter(toMom)) {
+      throw new ApiError({
+        status: 400,
+        message: "fromDate must be before or equal to toDate",
+      });
+    }
+
+    const currentStart = fromMom.toDate();
+    const currentEnd = toMom.toDate();
+    const durationMs = Math.max(1000 * 60, currentEnd.getTime() - currentStart.getTime());
+    const lastStart = new Date(currentStart.getTime() - durationMs);
+    const lastEnd = new Date(currentStart.getTime());
+
+    const diffDays = Math.ceil(durationMs / (1000 * 60 * 60 * 24));
+    let formatStr = "%Y-%m-%d";
+    if (diffDays <= 2) {
+      formatStr = "%Y-%m-%d %H:00";
+    } else if (diffDays > 60) {
+      formatStr = "%Y-%m";
+    }
+
+    return {
+      currentStart,
+      currentEnd,
+      lastStart,
+      lastEnd,
+      hasPreviousPeriod: true,
+      formatStr,
+      filterName: "custom",
+    };
+  }
+
+  // Standard presets
+  switch (rawFilter) {
+    case "daily":
+    case "day":
+    case "today": {
+      const currentStart = moment().startOf("day").toDate();
+      const currentEnd = moment().endOf("day").toDate();
+      const lastStart = moment().subtract(1, "day").startOf("day").toDate();
+      const lastEnd = moment().subtract(1, "day").endOf("day").toDate();
+      return {
+        currentStart,
+        currentEnd,
+        lastStart,
+        lastEnd,
+        hasPreviousPeriod: true,
+        formatStr: "%Y-%m-%d %H:00",
+        filterName: "daily",
+      };
+    }
+    case "monthly":
+    case "month": {
+      const currentStart = moment().subtract(1, "month").toDate();
+      const currentEnd = now;
+      const lastStart = moment().subtract(2, "months").toDate();
+      const lastEnd = currentStart;
+      return {
+        currentStart,
+        currentEnd,
+        lastStart,
+        lastEnd,
+        hasPreviousPeriod: true,
+        formatStr: "%Y-%m-%d",
+        filterName: "monthly",
+      };
+    }
+    case "yearly":
+    case "year": {
+      const currentStart = moment().subtract(1, "year").toDate();
+      const currentEnd = now;
+      const lastStart = moment().subtract(2, "years").toDate();
+      const lastEnd = currentStart;
+      return {
+        currentStart,
+        currentEnd,
+        lastStart,
+        lastEnd,
+        hasPreviousPeriod: true,
+        formatStr: "%Y-%m",
+        filterName: "yearly",
+      };
+    }
+    case "lifetime":
+    case "all": {
+      const currentStart = new Date(0);
+      const currentEnd = now;
+      return {
+        currentStart,
+        currentEnd,
+        lastStart: null,
+        lastEnd: null,
+        hasPreviousPeriod: false,
+        formatStr: "%Y-%m",
+        filterName: "lifetime",
+      };
+    }
+    case "weekly":
+    case "week":
+    default: {
+      const currentStart = moment().subtract(7, "days").toDate();
+      const currentEnd = now;
+      const lastStart = moment().subtract(14, "days").toDate();
+      const lastEnd = currentStart;
+      return {
+        currentStart,
+        currentEnd,
+        lastStart,
+        lastEnd,
+        hasPreviousPeriod: true,
+        formatStr: "%Y-%m-%d",
+        filterName: "weekly",
+      };
+    }
+  }
+}
+
 export class GrievanceController {
   /**
    * Get all calls and emails connected to a grievance
@@ -1249,26 +1413,14 @@ export class GrievanceController {
       }
 
       // Date range filter
+      const dateRangeInfo = resolveDashboardDateRange(req.query);
+      const rawPeriod = (period || req.query.filter || "").toString().trim().toLowerCase();
       let dateFilter: any = {};
-      if (period === "daily") {
+      if (rawPeriod !== "all" && rawPeriod !== "lifetime") {
         dateFilter = {
           createdAt: {
-            $gte: moment().startOf("day").toDate(),
-            $lte: moment().endOf("day").toDate(),
-          },
-        };
-      } else if (period === "weekly") {
-        dateFilter = {
-          createdAt: {
-            $gte: moment().startOf("isoWeek").toDate(),
-            $lte: moment().endOf("isoWeek").toDate(),
-          },
-        };
-      } else if (period === "monthly") {
-        dateFilter = {
-          createdAt: {
-            $gte: moment().startOf("month").toDate(),
-            $lte: moment().endOf("month").toDate(),
+            $gte: dateRangeInfo.currentStart,
+            $lte: dateRangeInfo.currentEnd,
           },
         };
       }
@@ -1448,31 +1600,22 @@ export class GrievanceController {
    */
   static getAdminDashboardAnalytics = asyncHandler(
     async (req: Request, res: Response) => {
-      const { filter = "week", district, districtId, limit } = req.query;
+      const { district, districtId, limit } = req.query;
 
-      let currentStart = new Date();
-      let lastStart = new Date();
+      const {
+        currentStart,
+        currentEnd,
+        lastStart,
+        lastEnd,
+        hasPreviousPeriod,
+        formatStr,
+        filterName,
+      } = resolveDashboardDateRange(req.query);
+
       const now = new Date();
 
-      if (filter === "week") {
-        currentStart.setDate(now.getDate() - 7);
-        lastStart.setDate(now.getDate() - 14);
-      } else if (filter === "month") {
-        currentStart.setMonth(now.getMonth() - 1);
-        lastStart.setMonth(now.getMonth() - 2);
-      } else if (filter === "year") {
-        currentStart.setFullYear(now.getFullYear() - 1);
-        lastStart.setFullYear(now.getFullYear() - 2);
-      } else if (filter === "lifetime") {
-        currentStart = new Date(0);
-        lastStart = new Date(0);
-      } else {
-        currentStart.setDate(now.getDate() - 7);
-        lastStart.setDate(now.getDate() - 14);
-      }
-
       const getMetrics = async (startDate: Date, endDate: Date) => {
-        const matchCondition = { createdAt: { $gte: startDate, $lt: endDate } };
+        const matchCondition = { createdAt: { $gte: startDate, $lte: endDate } };
         const [stats, extStats] = await Promise.all([
           Grievance.aggregate([
             { $match: matchCondition },
@@ -1484,7 +1627,10 @@ export class GrievanceController {
                   $sum: {
                     $cond: [
                       {
-                        $in: ["$status", ["OPEN", "IN_PROGRESS", "ESCALATED"]],
+                        $in: [
+                          "$status",
+                          ["OPEN", "IN_PROGRESS", "ESCALATED", "PENDING", "REOPENED"],
+                        ],
                       },
                       1,
                       0,
@@ -1501,7 +1647,53 @@ export class GrievanceController {
                 },
                 slaCompliant: {
                   $sum: {
-                    $cond: [{ $in: ["$escalationLevel", [0, null]] }, 1, 0],
+                    $cond: [
+                      {
+                        $cond: [
+                          {
+                            $gt: [
+                              {
+                                $ifNull: [
+                                  "$slaDeadline",
+                                  { $ifNull: ["$slaEndDate", null] },
+                                ],
+                              },
+                              null,
+                            ],
+                          },
+                          {
+                            $cond: [
+                              { $in: ["$status", ["RESOLVED", "CLOSED"]] },
+                              {
+                                $lte: [
+                                  { $ifNull: ["$resolvedAt", "$updatedAt"] },
+                                  { $ifNull: ["$slaDeadline", "$slaEndDate"] },
+                                ],
+                              },
+                              {
+                                $and: [
+                                  {
+                                    $gte: [
+                                      {
+                                        $ifNull: [
+                                          "$slaDeadline",
+                                          "$slaEndDate",
+                                        ],
+                                      },
+                                      now,
+                                    ],
+                                  },
+                                  { $in: ["$escalationLevel", [0, null]] },
+                                ],
+                              },
+                            ],
+                          },
+                          { $in: ["$escalationLevel", [0, null]] },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
                   },
                 },
                 ratingSum: {
@@ -1511,6 +1703,72 @@ export class GrievanceController {
                 },
                 ratingCount: {
                   $sum: { $cond: [{ $ifNull: ["$rating", false] }, 1, 0] },
+                },
+                withinBihar: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $or: [
+                          {
+                            $regexMatch: {
+                              input: { $ifNull: ["$address.state", ""] },
+                              regex: /^bihar$/i,
+                            },
+                          },
+                          {
+                            $regexMatch: {
+                              input: { $ifNull: ["$location.state", ""] },
+                              regex: /^bihar$/i,
+                            },
+                          },
+                          {
+                            $gt: [{ $ifNull: ["$location.district", null] }, null],
+                          },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                outsideBihar: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          {
+                            $or: [
+                              { $gt: [{ $ifNull: ["$address.state", null] }, null] },
+                              { $gt: [{ $ifNull: ["$location.state", null] }, null] },
+                            ],
+                          },
+                          {
+                            $not: {
+                              $regexMatch: {
+                                input: { $ifNull: ["$address.state", ""] },
+                                regex: /^bihar$/i,
+                              },
+                            },
+                          },
+                          {
+                            $not: {
+                              $regexMatch: {
+                                input: { $ifNull: ["$location.state", ""] },
+                                regex: /^bihar$/i,
+                              },
+                            },
+                          },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                seasonalCount: {
+                  $sum: {
+                    $cond: [{ $eq: ["$classification.isSeasonal", true] }, 1, 0],
+                  },
                 },
               },
             },
@@ -1527,7 +1785,7 @@ export class GrievanceController {
                       {
                         $in: [
                           "$status",
-                          ["OPEN", "IN_PROGRESS", "ESCALATED", "PENDING"],
+                          ["OPEN", "IN_PROGRESS", "ESCALATED", "PENDING", "REOPENED"],
                         ],
                       },
                       1,
@@ -1553,6 +1811,9 @@ export class GrievanceController {
           slaCompliant: 0,
           ratingSum: 0,
           ratingCount: 0,
+          withinBihar: 0,
+          outsideBihar: 0,
+          seasonalCount: 0,
         };
 
         const extResult = extStats[0] || {
@@ -1564,39 +1825,118 @@ export class GrievanceController {
         const combinedTotal = result.total + extResult.total;
         const combinedActive = result.active + extResult.active;
         const combinedResolved = result.resolved + extResult.resolved;
-        const combinedSlaCompliant = result.slaCompliant + extResult.total;
+
+        // SLA Compliance is computed over grievances with SLA tracking (internal)
+        const slaCompliance =
+          result.total > 0
+            ? Number(((result.slaCompliant / result.total) * 100).toFixed(1))
+            : 0;
 
         return {
           totalComplaints: combinedTotal,
           active: combinedActive,
           resolved: combinedResolved,
           escalated: result.escalated,
-          slaCompliance:
-            combinedTotal > 0
-              ? Number(
-                  ((combinedSlaCompliant / combinedTotal) * 100).toFixed(1),
-                )
-              : 0,
+          slaCompliance,
           satisfaction:
             result.ratingCount > 0
               ? Number((result.ratingSum / result.ratingCount).toFixed(1))
               : 0,
+          withinBihar: result.withinBihar + extResult.total,
+          outsideBihar: result.outsideBihar,
+          seasonalComplaints: result.seasonalCount,
         };
       };
 
-      const currentPeriod = await getMetrics(currentStart, now);
-      let previousPeriod = null;
-      if (filter !== "lifetime") {
-        previousPeriod = await getMetrics(lastStart, currentStart);
-      }
+      const startOfToday = moment().startOf("day").toDate();
+      const endOfToday = moment().endOf("day").toDate();
 
-      // Charts data only for current period
-      const formatStr =
-        filter === "year" || filter === "lifetime" ? "%Y-%m" : "%Y-%m-%d";
+      const [
+        currentPeriod,
+        previousPeriod,
+        fieldVisitsCompletedToday,
+        seasonalByGrievanceType,
+        seasonalBySeasonalType,
+      ] = await Promise.all([
+        getMetrics(currentStart, currentEnd),
+        hasPreviousPeriod && lastStart && lastEnd
+          ? getMetrics(lastStart, lastEnd)
+          : Promise.resolve(null),
+        FieldVisit.countDocuments({
+          status: "COMPLETED",
+          updatedAt: { $gte: startOfToday, $lte: endOfToday },
+        }),
+        Grievance.aggregate([
+          {
+            $match: {
+              createdAt: { $gte: currentStart, $lte: currentEnd },
+              "classification.isSeasonal": true,
+            },
+          },
+          {
+            $group: {
+              _id: "$classification.nature",
+              count: { $sum: 1 },
+            },
+          },
+          {
+            $lookup: {
+              from: "options",
+              localField: "_id",
+              foreignField: "_id",
+              as: "natureDetails",
+            },
+          },
+          {
+            $unwind: {
+              path: "$natureDetails",
+              preserveNullAndEmptyArrays: true,
+            },
+          },
+          {
+            $project: {
+              _id: 1,
+              name: { $ifNull: ["$natureDetails.title", "Other"] },
+              count: 1,
+            },
+          },
+          { $sort: { count: -1 } },
+        ]),
+        Grievance.aggregate([
+          {
+            $match: {
+              createdAt: { $gte: currentStart, $lte: currentEnd },
+              "classification.isSeasonal": true,
+            },
+          },
+          {
+            $group: {
+              _id: { $ifNull: ["$classification.seasonalType", "Unspecified"] },
+              count: { $sum: 1 },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              type: "$_id",
+              count: 1,
+            },
+          },
+          { $sort: { count: -1 } },
+        ]),
+      ]);
+
+      const seasonalTotal = seasonalByGrievanceType.reduce(
+        (acc: number, curr: any) => acc + (curr.count || 0),
+        0,
+      );
+
+      // Attach fieldVisitsCompletedToday directly to currentPeriod for convenience
+      (currentPeriod as any).fieldVisitsCompletedToday = fieldVisitsCompletedToday;
 
       const [trendRaisedInternal, trendRaisedExternal] = await Promise.all([
         Grievance.aggregate([
-          { $match: { createdAt: { $gte: currentStart, $lt: now } } },
+          { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
           {
             $group: {
               _id: { $dateToString: { format: formatStr, date: "$createdAt" } },
@@ -1605,7 +1945,7 @@ export class GrievanceController {
           },
         ]),
         ExternalGrievance.aggregate([
-          { $match: { createdAt: { $gte: currentStart, $lt: now } } },
+          { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
           {
             $group: {
               _id: { $dateToString: { format: formatStr, date: "$createdAt" } },
@@ -1636,7 +1976,7 @@ export class GrievanceController {
         Grievance.aggregate([
           {
             $match: {
-              updatedAt: { $gte: currentStart, $lt: now },
+              updatedAt: { $gte: currentStart, $lte: currentEnd },
               status: { $in: ["RESOLVED", "CLOSED"] },
             },
           },
@@ -1650,7 +1990,7 @@ export class GrievanceController {
         ExternalGrievance.aggregate([
           {
             $match: {
-              updatedAt: { $gte: currentStart, $lt: now },
+              updatedAt: { $gte: currentStart, $lte: currentEnd },
               status: { $in: ["RESOLVED", "CLOSED"] },
             },
           },
@@ -1681,7 +2021,7 @@ export class GrievanceController {
         .sort((a, b) => a._id.localeCompare(b._id));
 
       const bySubservice = await Grievance.aggregate([
-        { $match: { createdAt: { $gte: currentStart, $lt: now } } },
+        { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
         {
           $group: {
             _id: "$classification.service",
@@ -1712,7 +2052,7 @@ export class GrievanceController {
       ]);
 
       const byDistrict = await Grievance.aggregate([
-        { $match: { createdAt: { $gte: currentStart, $lt: now } } },
+        { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
         {
           $group: {
             _id: { $ifNull: ["$location.district", "Unknown"] },
@@ -1760,7 +2100,7 @@ export class GrievanceController {
       ]);
 
       const blockMatch: any = {
-        createdAt: { $gte: currentStart, $lt: now },
+        createdAt: { $gte: currentStart, $lte: currentEnd },
         "location.block": { $exists: true, $ne: null },
       };
 
@@ -1849,7 +2189,7 @@ export class GrievanceController {
       const byBlock = await Grievance.aggregate(blockPipeline);
 
       const bySource = await Grievance.aggregate([
-        { $match: { createdAt: { $gte: currentStart, $lt: now } } },
+        { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
         {
           $group: {
             _id: { $ifNull: ["$channel", "Unknown"] },
@@ -1878,13 +2218,32 @@ export class GrievanceController {
         },
       ]);
 
+      const seasonalSummary = {
+        total: seasonalTotal,
+        byGrievanceType: seasonalByGrievanceType,
+        bySeasonalType: seasonalBySeasonalType,
+      };
+
+      const geographicDistribution = {
+        withinBihar: currentPeriod.withinBihar,
+        outsideBihar: currentPeriod.outsideBihar,
+      };
+
       return new ApiResponse({
         res,
         status: 200,
         data: {
+          filter: filterName,
+          dateRange: {
+            fromDate: moment(currentStart).format("YYYY-MM-DD"),
+            toDate: moment(currentEnd).format("YYYY-MM-DD"),
+          },
           metrics: {
             currentPeriod,
             previousPeriod,
+            fieldVisitsCompletedToday,
+            seasonalComplaints: seasonalSummary,
+            geographicDistribution,
           },
           charts: {
             trend: {
@@ -1895,7 +2254,12 @@ export class GrievanceController {
             byDistrict,
             byBlock,
             bySource,
+            seasonalComplaints: seasonalSummary,
+            geographicDistribution,
           },
+          fieldVisitsCompletedToday,
+          seasonalComplaints: seasonalSummary,
+          geographicDistribution,
           byBlock,
         },
         message: "Admin dashboard analytics fetched successfully",
@@ -2147,25 +2511,18 @@ export class GrievanceController {
     async (req: Request, res: Response) => {
       const officerId = (req as any).user.id || (req as any).user._id;
       const officerObjId = new mongoose.Types.ObjectId(officerId.toString());
-      const { filter = "week" } = req.query;
 
-      let currentStart = new Date();
-      let lastStart = new Date();
+      const {
+        currentStart,
+        currentEnd,
+        lastStart,
+        lastEnd,
+        hasPreviousPeriod,
+        formatStr,
+        filterName,
+      } = resolveDashboardDateRange(req.query);
+
       const now = new Date();
-
-      if (filter === "week") {
-        currentStart.setDate(now.getDate() - 7);
-        lastStart.setDate(now.getDate() - 14);
-      } else if (filter === "month") {
-        currentStart.setMonth(now.getMonth() - 1);
-        lastStart.setMonth(now.getMonth() - 2);
-      } else if (filter === "year") {
-        currentStart.setFullYear(now.getFullYear() - 1);
-        lastStart.setFullYear(now.getFullYear() - 2);
-      } else {
-        currentStart.setDate(now.getDate() - 7);
-        lastStart.setDate(now.getDate() - 14);
-      }
 
       const formatDuration = (ms: number): string => {
         if (!ms || ms <= 0) return "0h";
@@ -2185,24 +2542,24 @@ export class GrievanceController {
         const [assignedCount, pendingCount, breachedCount, resolutionAgg] = await Promise.all([
           Grievance.countDocuments({
             assignedOfficer: officerObjId,
-            createdAt: { $gte: startDate, $lt: endDate },
+            createdAt: { $gte: startDate, $lte: endDate },
           }),
           Grievance.countDocuments({
             assignedOfficer: officerObjId,
             status: { $nin: ["RESOLVED", "CLOSED"] },
-            createdAt: { $gte: startDate, $lt: endDate },
+            createdAt: { $gte: startDate, $lte: endDate },
           }),
           GrievanceAnalyticLog.countDocuments({
             action: "ESCALATED",
             "metadata.breachedOfficer": officerObjId,
-            createdAt: { $gte: startDate, $lt: endDate },
+            createdAt: { $gte: startDate, $lte: endDate },
           }),
           Grievance.aggregate([
             {
               $match: {
                 assignedOfficer: officerObjId,
                 status: { $in: ["RESOLVED", "CLOSED"] },
-                updatedAt: { $gte: startDate, $lt: endDate },
+                updatedAt: { $gte: startDate, $lte: endDate },
               },
             },
             {
@@ -2285,8 +2642,10 @@ export class GrievanceController {
 
       // Execute current, previous metrics, next 48h SLA breach check, and officer ratings concurrently via DB engine
       const [currentMetrics, lastMetrics, breachStats, ratingStats] = await Promise.all([
-        getMetrics(currentStart, now),
-        getMetrics(lastStart, currentStart),
+        getMetrics(currentStart, currentEnd),
+        hasPreviousPeriod && lastStart && lastEnd
+          ? getMetrics(lastStart, lastEnd)
+          : Promise.resolve(null),
         // Independent from time filter — Direct indexed DB aggregation for SLA breach in next 48 hours
         Grievance.aggregate([
           {
@@ -2369,6 +2728,11 @@ export class GrievanceController {
         res,
         status: 200,
         data: {
+          filter: filterName,
+          dateRange: {
+            fromDate: moment(currentStart).format("YYYY-MM-DD"),
+            toDate: moment(currentEnd).format("YYYY-MM-DD"),
+          },
           currentPeriod: {
             totalAssigned: currentMetrics.assignedCount,
             pending: currentMetrics.pendingCount,
@@ -2381,18 +2745,20 @@ export class GrievanceController {
             avgResolutionTime: effectiveAvgResolutionTime,
             rating: effectiveRating,
           },
-          previousPeriod: {
-            totalAssigned: lastMetrics.assignedCount,
-            pending: lastMetrics.pendingCount,
-            resolved: lastMetrics.resolvedCount,
-            slaBreached: lastMetrics.breachedCount,
-            closed: lastMetrics.closedCount,
-            slaBreachNext48Hours: 0,
-            resolvedWithinSla: lastMetrics.resolvedWithinSlaCount,
-            withinSlaPercentage: lastMetrics.withinSlaPercentage,
-            avgResolutionTime: lastMetrics.avgResolutionTime,
-            rating: effectiveRating,
-          },
+          previousPeriod: lastMetrics
+            ? {
+                totalAssigned: lastMetrics.assignedCount,
+                pending: lastMetrics.pendingCount,
+                resolved: lastMetrics.resolvedCount,
+                slaBreached: lastMetrics.breachedCount,
+                closed: lastMetrics.closedCount,
+                slaBreachNext48Hours: 0,
+                resolvedWithinSla: lastMetrics.resolvedWithinSlaCount,
+                withinSlaPercentage: lastMetrics.withinSlaPercentage,
+                avgResolutionTime: lastMetrics.avgResolutionTime,
+                rating: effectiveRating,
+              }
+            : null,
           slaBreachNext48Hours,
           withinSlaPercentage: effectiveWithinSlaPercentage,
           avgResolutionTime: effectiveAvgResolutionTime,

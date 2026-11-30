@@ -231,7 +231,12 @@ export const reopenGrievanceSchema = z.object({
 });
 
 export const cceDashboardAnalyticsQuerySchema = z.object({
-  period: z.enum(["daily", "weekly", "monthly", "all"]).default("all"),
+  period: z.string().optional().default("all"),
+  filter: z.string().optional(),
+  fromDate: z.string().optional(),
+  toDate: z.string().optional(),
+  startDate: z.string().optional(),
+  endDate: z.string().optional(),
   agentId: z.string().regex(/^[0-9a-fA-F]{24}$/, "Invalid agent ObjectId").optional(),
   recentCallsLimit: z.coerce.number().min(1).max(20).default(4),
 });
