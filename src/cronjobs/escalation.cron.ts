@@ -162,8 +162,16 @@ export const checkAndEscalateGrievances = async () => {
           const breachedOfficerId = grievance.assignedOfficer;
 
           // Reassign and jump to the correct next level
+          const escalateTime = new Date();
           grievance.assignedOfficer = nextOfficer._id as any;
-          grievance.assignedAt = new Date() as any;
+          grievance.assignedAt = escalateTime as any;
+          grievance.slaStartDate = escalateTime as any;
+          const nextStepRole = workflowLevels[nextValidLevelIndex]?.role?.toString();
+          const nextStepSla = slaConfig.escalations.find((e: any) => e.role?.toString() === nextStepRole);
+          const deadlineHours = nextStepSla?.slaHours || 24;
+          const escalateDeadline = new Date(Date.now() + deadlineHours * 60 * 60 * 1000);
+          grievance.slaDeadline = escalateDeadline as any;
+          grievance.slaEndDate = escalateDeadline as any;
           grievance.escalationLevel = nextValidLevelIndex;
           grievance.status = "OPEN"; 
           grievance.slaWarningSent = false;

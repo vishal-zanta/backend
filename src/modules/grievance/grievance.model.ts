@@ -77,6 +77,9 @@ export interface IGrievance extends Document {
   assignedPriority?: "NORMAL" | "URGENT" | "CRITICAL" ;
   assignedOfficer?: mongoose.Types.ObjectId;
   assignedAt?: Date;
+  slaDeadline?: Date;
+  slaStartDate?: Date;
+  slaEndDate?: Date;
   resolvedAt?: Date;
   resolvedReason?: string;
   status?: "PENDING" | "OPEN" | "IN_PROGRESS" | "RESOLVED" | "CLOSED" | "REOPENED" | "ESCALATED";
@@ -261,6 +264,19 @@ const GrievanceSchema = new Schema<IGrievance>(
     },
     assignedAt: {
       type: Date,
+      index: true,
+    },
+    slaStartDate: {
+      type: Date,
+      index: true,
+    },
+    slaDeadline: {
+      type: Date,
+      index: true,
+    },
+    slaEndDate: {
+      type: Date,
+      index: true,
     },
     resolvedAt: {
       type: Date,
@@ -344,6 +360,11 @@ const GrievanceSchema = new Schema<IGrievance>(
     timestamps: true,
   },
 );
+
+GrievanceSchema.index({ assignedOfficer: 1, status: 1, slaDeadline: 1 });
+GrievanceSchema.index({ assignedOfficer: 1, status: 1, slaEndDate: 1 });
+GrievanceSchema.index({ assignedOfficer: 1, status: 1, slaStartDate: 1 });
+GrievanceSchema.index({ assignedOfficer: 1, status: 1, updatedAt: 1 });
 
 // Pre-save hook to capture changes before they are committed
 GrievanceSchema.pre("save", function () {

@@ -14,6 +14,7 @@ import { WorkflowLevel } from "../workflowLevel/workflowLevel.model.js";
 import { OfficerTagging } from "../officerTagging/officerTagging.model.js";
 import { NotificationService } from "../notifications/notification.service.js";
 import { SmsService } from "../sms/sms.service.js";
+import { SlaConfig } from "../slaConfig/slaConfig.model.js";
 import moment from "moment";
 
 // Helper to determine the Attachment schema 'type' from mimetype
@@ -35,6 +36,46 @@ const getStateCode = (stateName?: string): string => {
 };
 
 export class GrievanceService {
+  /**
+   * Fast calculation of SLA deadline at assignment time to persist in MongoDB.
+   * Eliminates the need for real-time document looping in queries.
+   */
+  static async calculateSlaDeadline(
+    serviceId: any,
+    officerId: any,
+    baseDate: Date = new Date()
+  ): Promise<{ deadline: Date; slaHours: number }> {
+    let slaHours = 48; // default fallback 48 hours
+
+    try {
+      if (serviceId && officerId) {
+        const [user, slaConfig, serviceDoc] = await Promise.all([
+          User.findById(officerId).select('roles').lean(),
+          SlaConfig.findOne({ service: serviceId, active: true }).lean(),
+          Service.findById(serviceId).select('sla').lean(),
+        ]);
+
+        const userRoles = (user?.roles || []).map((r: any) => (r._id || r).toString());
+
+        if (slaConfig && slaConfig.escalations && slaConfig.escalations.length > 0) {
+          const roleSla = slaConfig.escalations.find((e: any) =>
+            userRoles.includes(e.role?.toString())
+          );
+          if (roleSla && roleSla.slaHours > 0) {
+            slaHours = roleSla.slaHours;
+          }
+        } else if (serviceDoc && serviceDoc.sla > 0) {
+          slaHours = serviceDoc.sla;
+        }
+      }
+    } catch (e: any) {
+      console.warn('[calculateSlaDeadline] error fetching SLA config, using fallback:', e?.message);
+    }
+
+    const deadline = new Date(baseDate.getTime() + slaHours * 60 * 60 * 1000);
+    return { deadline, slaHours };
+  }
+
   /**
    * Determine the best officer to assign to a grievance based on workflow levels,
    * tagged sub-services, and wards (round-robin).
@@ -225,9 +266,18 @@ export class GrievanceService {
     if (serviceId && !isCreatedByCitizen) {
       const assignedOfficerId = await GrievanceService.autoAssignOfficer(serviceId, location);
       if (assignedOfficerId) {
+        const assignedTime = new Date();
         payloadToCreate.assignedOfficer = assignedOfficerId;
-        payloadToCreate.assignedAt = new Date();
+        payloadToCreate.assignedAt = assignedTime;
+        payloadToCreate.slaStartDate = assignedTime;
         payloadToCreate.status = "IN_PROGRESS";
+        const { deadline } = await GrievanceService.calculateSlaDeadline(
+          serviceId,
+          assignedOfficerId,
+          assignedTime
+        );
+        payloadToCreate.slaDeadline = deadline;
+        payloadToCreate.slaEndDate = deadline;
       } else {
         autoAssignFailed = true;
       }
@@ -324,7 +374,8 @@ export class GrievanceService {
 
         // Send Officer Task Assignment SMS to Officer
         if (assignedUser.phone) {
-          const slaDeadline = moment().add(48, "hours").format("DD-MM-YYYY hh:mm A");
+          const deadlineDate = newGrievance.slaDeadline ? new Date(newGrievance.slaDeadline) : moment().add(48, "hours").toDate();
+          const slaDeadline = moment(deadlineDate).format("DD-MM-YYYY hh:mm A");
           SmsService.sendOfficerTaskAssigned(assignedUser.phone, newGrievance.grievanceId, slaDeadline).catch(e =>
             console.error("[Grievance Service] SMS error for officer assign:", e?.message)
           );
