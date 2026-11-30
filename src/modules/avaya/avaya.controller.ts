@@ -14,6 +14,7 @@ import { getIO } from '../../config/socket.js';
 import mongoose from 'mongoose';
 import clog from '../../utils/customLog.js';
 import { ActivityService } from '../activity/activity.service.js';
+import { AgentStatusService } from './agentStatus.service.js';
 
 export class AvayaController {
 
@@ -44,9 +45,9 @@ export class AvayaController {
         totalRecipients += io.sockets?.adapter?.rooms?.get(r)?.size || 0;
       });
 
-      clog.info(`[Socket] Emitting "${eventName}"`, {
+      clog.info(`[Socket] Broadcasting "${eventName}" across cluster`, {
         targetRooms: rooms,
-        recipientSocketsFound: totalRecipients,
+        localSocketsFound: totalRecipients,
         event: data?.event || eventName,
         extension: extension || data?.extension
       });
@@ -58,15 +59,15 @@ export class AvayaController {
   }
 
   /**
-   * Webhook Receiver — handles RINGING, ANSWERED, TALKING, DROPPED from PBX
+   * Process incoming telephony event (invoked by both BullMQ Worker and Webhook endpoint)
+   * Updates database, sends socket notifications, and syncs live Redis agent state table.
    */
-  static handleWebhook = asyncHandler(async (req: Request, res: Response) => {
-    clog.info("avaya webhook received", req.body);
-    const { event, extension, callerId, calledId, durationSeconds, timestamp } = req.body;
+  public static async processTelephonyEvent(body: any): Promise<any> {
+    const { event, extension, callerId, calledId, durationSeconds, timestamp } = body || {};
     const eventTime = timestamp || new Date().toISOString();
 
     if (!event || !extension) {
-      return res.status(400).json({ success: false, message: 'event and extension are required' });
+      return { success: false, message: 'event and extension are required' };
     }
 
     const extStr = String(extension).trim();
@@ -74,6 +75,7 @@ export class AvayaController {
 
     // Find agent by extension (string match)
     const agent = await User.findOne({ 'cceConfig.extension': extStr }).lean();
+    const agentId = agent?.cceConfig?.agentId || extStr;
 
     const emitEvent = (eventName: string, data: any) => {
       AvayaController.emitSocketEvent(eventName, data, agent?._id?.toString(), extStr);
@@ -91,6 +93,15 @@ export class AvayaController {
 
     // 1. RINGING / ALERTING / OFFERED
     if (normalizedEvent === 'RINGING' || normalizedEvent === 'ALERTING' || normalizedEvent === 'OFFERED') {
+      await AgentStatusService.updateAgentState(
+        agentId,
+        extStr,
+        'RINGING',
+        '',
+        cleanCaller || callerId,
+        cleanCalled || calledId
+      );
+
       const citizen = cleanCaller
         ? await Citizen.findOne({ mobile: cleanCaller })
             .populate('address.district')
@@ -127,11 +138,20 @@ export class AvayaController {
         screenPop: { callerMobile: cleanCaller || callerId, isRegisteredCitizen: !!citizen, citizen, recentGrievances }
       };
       emitEvent('call:ringing', payload);
-      return res.status(200).json({ success: true, message: 'RINGING event processed', data: payload });
+      return { success: true, message: 'RINGING event processed', data: payload };
     }
 
     // 2. ANSWERED / TALKING / ESTABLISHED / CONNECTED
     if (normalizedEvent === 'ANSWERED' || normalizedEvent === 'TALKING' || normalizedEvent === 'ESTABLISHED' || normalizedEvent === 'CONNECTED') {
+      await AgentStatusService.updateAgentState(
+        agentId,
+        extStr,
+        'ON_CALL',
+        '',
+        cleanCaller || callerId,
+        cleanCalled || calledId
+      );
+
       let callDoc = null;
       if (agent?._id) {
         callDoc = await Call.findOne({
@@ -156,16 +176,27 @@ export class AvayaController {
 
       const payload = { event: 'ANSWERED', callId: callDoc?.callId, extension: extStr, callerId, calledId, timestamp: eventTime, agentStatus: 'In Call' };
       emitEvent('call:answered', payload);
-      return res.status(200).json({ success: true, message: `${normalizedEvent} event processed as ANSWERED`, data: payload });
+      return { success: true, message: `${normalizedEvent} event processed as ANSWERED`, data: payload };
     }
 
     // 3. DROPPED / DISCONNECTED / IDLE / HANGUP
     if (normalizedEvent === 'DROPPED' || normalizedEvent === 'DISCONNECTED' || normalizedEvent === 'IDLE' || normalizedEvent === 'HANGUP') {
-      const duration = `${durationSeconds || 0}s`;
+      const durSec = durationSeconds || 0;
+      const duration = `${durSec}s`;
       let callDoc = null;
 
+      // Update agent state to COOLDOWN / AFTER_CALL_WORK in Redis (no forced auto-optin)
+      await AgentStatusService.updateAgentState(
+        agentId,
+        extStr,
+        'COOLDOWN',
+        'AFTER_CALL_WORK',
+        '',
+        '',
+        durSec
+      );
+
       // Scope call completion strictly to this agent's own call.
-      // If a supervisor (CCS) drops from a conference, do NOT match or terminate the CCE's active call!
       if (agent?._id) {
         callDoc = await Call.findOne({
           agent: agent._id,
@@ -189,29 +220,69 @@ export class AvayaController {
         await callDoc.save();
       }
 
-      const payload = { event: 'DROPPED', callId: callDoc?.callId, extension: extStr, callerId, calledId, durationSeconds: durationSeconds || 0, timestamp: eventTime, agentStatus: 'Available' };
+      const payload = { event: 'DROPPED', callId: callDoc?.callId, extension: extStr, callerId, calledId, durationSeconds: durSec, timestamp: eventTime, agentStatus: 'COOLDOWN' };
       emitEvent('call:dropped', payload);
-      return res.status(200).json({ success: true, message: `${normalizedEvent} event processed as DROPPED`, data: payload });
+      return { success: true, message: `${normalizedEvent} event processed as DROPPED`, data: payload };
     }
 
     // 4. HELD / HOLD
     if (normalizedEvent === 'HELD' || normalizedEvent === 'HOLD') {
+      await AgentStatusService.updateAgentState(agentId, extStr, 'HELD', '', callerId, calledId);
       const payload = { event: 'HELD', extension: extStr, callerId, calledId, timestamp: eventTime, agentStatus: 'On Hold' };
       emitEvent('call:hold', payload);
-      return res.status(200).json({ success: true, message: 'HELD event processed', data: payload });
+      return { success: true, message: 'HELD event processed', data: payload };
     }
 
     // 5. UNHELD / RETRIEVED
     if (normalizedEvent === 'UNHELD' || normalizedEvent === 'RETRIEVED') {
+      await AgentStatusService.updateAgentState(agentId, extStr, 'ON_CALL', '', callerId, calledId);
       const payload = { event: 'UNHELD', extension: extStr, callerId, calledId, timestamp: eventTime, agentStatus: 'In Call' };
       emitEvent('call:unhold', payload);
-      return res.status(200).json({ success: true, message: 'UNHELD event processed', data: payload });
+      return { success: true, message: 'UNHELD event processed', data: payload };
+    }
+
+    // 6. READY / AGENT_READY / READY_FREE — Cooldown finished on Avaya PBX (or agent pressed Ready)
+    if (normalizedEvent === 'READY' || normalizedEvent === 'AGENT_READY' || normalizedEvent === 'READY_FREE') {
+      await AgentStatusService.updateAgentState(agentId, extStr, 'READY_FREE', 'AVAYA_READY');
+      const payload = { event: 'READY_FREE', extension: extStr, agentId, agentStatus: 'READY_FREE', timestamp: eventTime };
+      emitEvent('call:ready', payload);
+      emitEvent('agent:ready', payload);
+      return { success: true, message: 'Agent automatically transitioned to READY_FREE from Avaya PBX', data: payload };
     }
 
     // Generic fallback: emit event so frontend is always notified of custom PBX events
     const genericPayload = { event: normalizedEvent, extension: extStr, callerId, calledId, timestamp: eventTime };
     emitEvent(`call:${normalizedEvent.toLowerCase()}`, genericPayload);
-    return res.status(200).json({ success: true, message: `Event ${event} acknowledged and emitted as call:${normalizedEvent.toLowerCase()}` });
+    return { success: true, message: `Event ${event} acknowledged and emitted as call:${normalizedEvent.toLowerCase()}` };
+  }
+
+  /**
+   * Webhook Receiver — backward compatible HTTP endpoint for PBX events
+   */
+  static handleWebhook = asyncHandler(async (req: Request, res: Response) => {
+    clog.info("avaya webhook received", req.body);
+    const result = await AvayaController.processTelephonyEvent(req.body);
+    const statusCode = result?.success === false ? 400 : 200;
+    return res.status(statusCode).json(result);
+  });
+
+  /**
+   * Sub-millisecond lookup of live agent status directly from Redis table
+   * GET /api/v1/telephony/agent/:agentId/live-status
+   */
+  static getAgentLiveStatus = asyncHandler(async (req: Request, res: Response) => {
+    const agentId = String(req.params.agentId || '');
+    const status = await AgentStatusService.getAgentStatus(agentId);
+    return res.status(200).json({ success: true, data: status });
+  });
+
+  /**
+   * Instant lookup of all active agents live statuses
+   * GET /api/v1/telephony/agents/live-status
+   */
+  static getAllAgentsLiveStatus = asyncHandler(async (_req: Request, res: Response) => {
+    const agents = await AgentStatusService.getAllActiveAgents();
+    return res.status(200).json({ success: true, total: agents.length, data: agents });
   });
 
   /**
@@ -764,17 +835,38 @@ export class AvayaController {
     }
 
     let reconnected = false;
-    if (!avayaStatus?.isLoggedIn || avayaStatus?.state === 'LOGGED_OUT') {
+    if (!avayaStatus?.isLoggedIn || avayaStatus?.state === 'LOGGED_OUT' || avayaStatus?.state === 'OFFLINE') {
       try {
         await AvayaService.agentLogin(agentId, extension, password || '123456');
         const webhookUrl = process.env.AVAYA_WEBHOOK_URL || 'https://backend.bugslayer.in/api/v1/telephony/webhook';
         await AvayaService.monitorExtensions([extension], webhookUrl);
-        reconnected = true;
-        try {
-          avayaStatus = await AvayaService.getAgentStatus(agentId);
-        } catch (e) { /* keep previous */ }
-      } catch (e) {
-        console.error('Avaya auto-reconnect failed:', e);
+        
+        // Query Avaya directly to verify whether the softphone was actually available and logged in
+        const freshStatus = await AvayaService.getAgentStatus(agentId);
+        if (freshStatus?.isLoggedIn && freshStatus?.state !== 'LOGGED_OUT' && freshStatus?.state !== 'OFFLINE') {
+          avayaStatus = freshStatus;
+          reconnected = true;
+        } else {
+          // Softphone is not registered/available on Avaya PBX
+          avayaStatus = {
+            isLoggedIn: false,
+            state: 'LOGGED_OUT',
+            agentId,
+            extension,
+            message: 'Station/Softphone is not registered on Avaya PBX'
+          };
+          reconnected = false;
+        }
+      } catch (e: any) {
+        // PBX or softphone unavailable
+        avayaStatus = {
+          isLoggedIn: false,
+          state: 'LOGGED_OUT',
+          agentId,
+          extension,
+          message: 'Softphone is not available or Avaya rejected login'
+        };
+        reconnected = false;
       }
     }
 
@@ -783,10 +875,24 @@ export class AvayaController {
       status: { $in: ['Ringing', 'In Call', 'Initiated', 'Pending'] }
     }).sort({ createdAt: -1 }).lean();
 
-    let unifiedStatus = 'AVAILABLE';
-    if (user.isBreak) unifiedStatus = 'ON_BREAK';
-    else if (activeCall?.status === 'Ringing') unifiedStatus = 'RINGING';
-    else if (activeCall?.status === 'In Call') unifiedStatus = 'IN_CALL';
+    const avayaState = String(avayaStatus?.state || avayaStatus?.data?.state || '').toUpperCase().trim();
+    let unifiedStatus = 'OFFLINE';
+
+    if (!avayaStatus?.isLoggedIn || avayaState === 'LOGGED_OUT' || avayaState === 'OFFLINE' || avayaState === 'UNKNOWN') {
+      unifiedStatus = 'OFFLINE';
+    } else if (user.isBreak || avayaState === 'NOT_READY' || avayaState === 'BREAK') {
+      unifiedStatus = 'ON_BREAK';
+    } else if (activeCall?.status === 'Ringing' || avayaState === 'RINGING') {
+      unifiedStatus = 'RINGING';
+    } else if (activeCall?.status === 'In Call' || avayaState === 'ON_CALL') {
+      unifiedStatus = 'IN_CALL';
+    } else if (avayaState === 'COOLDOWN' || avayaState === 'WORKING_AFTER_CALL') {
+      unifiedStatus = 'COOLDOWN';
+    } else if (avayaState === 'READY' || avayaState === 'READY_FREE') {
+      unifiedStatus = 'AVAILABLE';
+    } else {
+      unifiedStatus = avayaState || 'OFFLINE';
+    }
 
     return new ApiResponse({
       res, status: 200,

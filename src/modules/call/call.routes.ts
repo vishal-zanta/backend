@@ -11,6 +11,9 @@ router.use(authProtect);
 // Get paginated call history with RBAC
 router.get('/', CallController.getCalls);
 
+// Get CCE scorecard counts (Today vs Yesterday, This Week vs Last Week)
+router.get('/scorecard', CallController.getCceScorecardCounts);
+
 // Mark call as evidence
 router.patch('/:id/evidence', CallController.markAsEvidence);
 

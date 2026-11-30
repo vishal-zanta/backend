@@ -4,6 +4,7 @@ export interface ICall extends Document {
   callId: string;
   agent: mongoose.Types.ObjectId;
   duration: string;
+  durationSeconds?: number;
   complaintId?: mongoose.Types.ObjectId;
   complaintIdString?: string;
   status: string;
@@ -16,6 +17,8 @@ export interface ICall extends Document {
   taggedDate?: Date;
   citizenMobile: string;
   callType: string;
+  rating?: number;
+  answeredWithinSla?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -76,6 +79,19 @@ const callSchema = new Schema<ICall>({
     type: String,
     enum: ['Inbound', 'Outbound'],
     default: 'Inbound'
+  },
+  durationSeconds: {
+    type: Number,
+    default: 0
+  },
+  rating: {
+    type: Number,
+    min: 1,
+    max: 5
+  },
+  answeredWithinSla: {
+    type: Boolean,
+    default: true
   }
 }, {
   timestamps: true

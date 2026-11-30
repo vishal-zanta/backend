@@ -74,7 +74,8 @@ export class ExternalGrievanceController {
       apiSyncStatus,
       lastSyncAttempt: new Date(),
       syncAttempts: 1,
-      lastSyncError: lastSyncError || undefined
+      lastSyncError: lastSyncError || undefined,
+      createdBy: (req as any).user?._id || undefined
     });
 
     const actorId = (req as any).user?._id || (req as any).citizen?._id || null;

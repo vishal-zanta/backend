@@ -12,6 +12,10 @@ import { adminPasswordResetTemplate } from '../../templates/adminPasswordReset.t
 import { OfficerTagging } from '../officerTagging/officerTagging.model.js';
 import { ROLES } from '../../config/roles.config.js';
 import { ActivityService } from '../activity/activity.service.js';
+import { Call } from '../call/call.model.js';
+import { AvayaService } from '../avaya/avaya.service.js';
+import { getIO } from '../../config/socket.js';
+import moment from 'moment';
 
 function generatePrefix(designation: string): string {
   return designation
@@ -567,6 +571,254 @@ export class UserController {
         },
       },
       message: 'CCE tracking list fetched successfully',
+    });
+  });
+
+  /**
+   * Get all agents under the logged-in CCE's supervisor (including supervisor),
+   * with real-time status: 'oncall' | 'available' | 'offline' | 'break' | 'notavailable'
+   */
+  static getSupervisorTeamAgents = asyncHandler(async (req: Request, res: Response) => {
+    const currentUserId = ((req as any).user?._id || (req as any).user?.id)?.toString();
+
+    // 1. Fetch current user to identify supervisor
+    const currentUser = await User.findById(currentUserId)
+      .select('name userCode roles supervisor cceConfig isBreak')
+      .populate('roles', 'level designationEnglish')
+      .lean();
+
+    if (!currentUser) {
+      throw new ApiError({ status: 404, message: 'User not found' });
+    }
+
+    const isSupervisor = currentUser.roles?.some((r: any) => r.level === 'Supervisor');
+    const isAdmin = currentUser.roles?.some((r: any) => r.level === 'Admin');
+
+    let targetSupervisorId: string | null = null;
+    if (req.query.supervisorId && (isAdmin || isSupervisor)) {
+      targetSupervisorId = String(req.query.supervisorId);
+    } else if (isSupervisor) {
+      targetSupervisorId = currentUserId;
+    } else if (currentUser.supervisor) {
+      targetSupervisorId = currentUser.supervisor.toString();
+    }
+
+    let supervisorDoc: any = null;
+    let agentQuery: any = {};
+
+    if (targetSupervisorId) {
+      supervisorDoc = await User.findById(targetSupervisorId)
+        .select('name userCode email phone roles cceConfig isBreak lastLogin adminLogout status')
+        .populate('roles', 'designationEnglish level')
+        .lean();
+
+      agentQuery = {
+        supervisor: new mongoose.Types.ObjectId(targetSupervisorId),
+        status: { $ne: 'INACTIVE' },
+      };
+    } else {
+      // Fallback: If no supervisor is linked to this CCE, find peers with CCE role
+      const cceRoles = await Role.find({ level: 'CCE' }).select('_id');
+      agentQuery = {
+        roles: { $in: cceRoles.map((r) => r._id) },
+        status: 'ACTIVE',
+      };
+    }
+
+    const agentDocs = await User.find(agentQuery)
+      .select('name userCode email phone roles supervisor cceConfig isBreak lastLogin adminLogout status')
+      .populate('roles', 'designationEnglish level')
+      .lean();
+
+    // Include supervisor in the list of team members
+    const allUsersToProcess = supervisorDoc
+      ? [
+          supervisorDoc,
+          ...agentDocs.filter((a) => a._id.toString() !== supervisorDoc._id.toString()),
+        ]
+      : agentDocs;
+
+    // 2. Active Calls lookup in Call collection
+    const activeCalls = await Call.find({
+      status: { $in: ['In Call', 'Ringing', 'Initiated'] },
+    })
+      .select('agent callId status duration createdAt')
+      .lean();
+
+    const activeCallMap = new Map(
+      activeCalls.map((c: any) => [c.agent?.toString(), c])
+    );
+
+    // 3. Today's calls count lookup for each team member
+    const startOfToday = moment().startOf('day').toDate();
+    const endOfToday = moment().endOf('day').toDate();
+    const teamUserIds = allUsersToProcess.map((u) => new mongoose.Types.ObjectId(u._id.toString()));
+
+    const todayCallsAgg = await Call.aggregate([
+      {
+        $match: {
+          agent: { $in: teamUserIds },
+          createdAt: { $gte: startOfToday, $lte: endOfToday },
+        },
+      },
+      {
+        $group: {
+          _id: '$agent',
+          count: { $sum: 1 },
+        },
+      },
+    ]);
+
+    const todayCallsMap = new Map<string, number>();
+    todayCallsAgg.forEach((item: any) => {
+      todayCallsMap.set(item._id?.toString(), item.count || 0);
+    });
+
+    // 4. Socket presence
+    let io: any = null;
+    try {
+      io = getIO();
+    } catch (e) {}
+
+    // 5. Avaya Agent Status lookup in parallel with 2s timeout
+    const avayaResults = await Promise.allSettled(
+      allUsersToProcess.map(async (u) => {
+        const agentId = u.cceConfig?.agentId;
+        if (!agentId) return null;
+        try {
+          return await AvayaService.getAgentStatus(agentId, { timeout: 2000 });
+        } catch (e) {
+          return null;
+        }
+      })
+    );
+
+    let oncallCount = 0;
+    let availableCount = 0;
+    let breakCount = 0;
+    let offlineCount = 0;
+    let notAvailableCount = 0;
+
+    const agents = await Promise.all(
+      allUsersToProcess.map(async (agent: any, idx: number) => {
+        const aId = agent._id.toString();
+        const isThisUserSupervisor = targetSupervisorId
+          ? aId === targetSupervisorId
+          : agent.roles?.some((r: any) => r.level === 'Supervisor');
+
+        // Check Redis heartbeat
+        let isRedisOnline = false;
+        try {
+          const activity = await ActivityService.getUserActivity(aId);
+          isRedisOnline = !!activity?.isOnline;
+        } catch (e) {}
+
+        const isSocketConnected = io
+          ? (io.sockets?.adapter?.rooms?.get(aId)?.size ?? 0) > 0
+          : false;
+
+        const isLoggedOut =
+          agent.adminLogout &&
+          agent.lastLogin &&
+          new Date(agent.adminLogout).getTime() >= new Date(agent.lastLogin).getTime();
+
+        const isOnline = (isSocketConnected || isRedisOnline) && !isLoggedOut;
+
+        // Active call check
+        const activeCall = activeCallMap.get(aId);
+
+        // Avaya status check
+        const avayaRes = avayaResults[idx];
+        const avayaData = avayaRes.status === 'fulfilled' ? avayaRes.value : null;
+        const isAvayaConnected =
+          !!agent.cceConfig?.extension &&
+          !!agent.cceConfig?.agentId &&
+          (avayaData?.isLoggedIn === true ||
+            (avayaData?.state && avayaData.state !== 'LOGGED_OUT' && avayaData.state !== 'UNKNOWN'));
+
+        // Determine Status: 'oncall' | 'break' | 'offline' | 'notavailable' | 'available'
+        let status: 'oncall' | 'available' | 'break' | 'offline' | 'notavailable';
+        let statusLabel: string;
+
+        if (activeCall) {
+          status = 'oncall';
+          statusLabel = 'On Call';
+          oncallCount++;
+        } else if (agent.isBreak) {
+          status = 'break';
+          statusLabel = 'On Break';
+          breakCount++;
+        } else if (!isOnline) {
+          status = 'offline';
+          statusLabel = 'Offline';
+          offlineCount++;
+        } else if (!isAvayaConnected) {
+          // Logged in to CRM, but not connected with Avaya for call ready
+          status = 'notavailable';
+          statusLabel = 'Not Available (Avaya Disconnected)';
+          notAvailableCount++;
+        } else {
+          status = 'available';
+          statusLabel = 'Available';
+          availableCount++;
+        }
+
+        const primaryRole = agent.roles?.[0];
+        const roleName =
+          primaryRole?.designationEnglish ||
+          primaryRole?.level ||
+          (isThisUserSupervisor ? 'Supervisor' : 'CCE');
+
+        return {
+          id: aId,
+          _id: aId,
+          name: agent.name,
+          userCode: agent.userCode,
+          role: roleName,
+          roleLevel: primaryRole?.level || (isThisUserSupervisor ? 'Supervisor' : 'CCE'),
+          isSupervisor: isThisUserSupervisor,
+          extension: agent.cceConfig?.extension || null,
+          status,
+          statusLabel,
+          isBreak: !!agent.isBreak,
+          isCrmOnline: isOnline,
+          isAvayaConnected,
+          activeCall: activeCall
+            ? {
+                callId: activeCall.callId,
+                status: activeCall.status,
+              }
+            : null,
+          todayCallsCount: todayCallsMap.get(aId) || 0,
+          todayCallCount: todayCallsMap.get(aId) || 0,
+        };
+      })
+    );
+
+    return new ApiResponse({
+      res,
+      status: 200,
+      data: {
+        supervisor: supervisorDoc
+          ? {
+              id: supervisorDoc._id.toString(),
+              name: supervisorDoc.name,
+              userCode: supervisorDoc.userCode,
+              role: supervisorDoc.roles?.[0]?.designationEnglish || 'Supervisor',
+            }
+          : null,
+        summary: {
+          total: agents.length,
+          available: availableCount,
+          oncall: oncallCount,
+          break: breakCount,
+          notavailable: notAvailableCount,
+          offline: offlineCount,
+          totalTodayCalls: Array.from(todayCallsMap.values()).reduce((a, b) => a + b, 0),
+        },
+        agents,
+      },
+      message: 'Supervisor team agents fetched successfully',
     });
   });
 }

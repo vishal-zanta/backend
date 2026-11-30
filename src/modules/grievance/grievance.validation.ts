@@ -229,3 +229,10 @@ export const submitFeedbackSchema = z.object({
 export const reopenGrievanceSchema = z.object({
   reOpenReason: requiredText("Reason for reopening is strictly mandatory and cannot be empty spaces."),
 });
+
+export const cceDashboardAnalyticsQuerySchema = z.object({
+  period: z.enum(["daily", "weekly", "monthly", "all"]).default("all"),
+  agentId: z.string().regex(/^[0-9a-fA-F]{24}$/, "Invalid agent ObjectId").optional(),
+  recentCallsLimit: z.coerce.number().min(1).max(20).default(4),
+});
+

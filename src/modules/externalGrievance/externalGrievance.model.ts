@@ -15,6 +15,7 @@ export interface IExternalGrievance extends Document {
   lastSyncAttempt?: Date;
   syncAttempts?: number;
   lastSyncError?: string | null;
+  createdBy?: mongoose.Types.ObjectId;
   
   createdAt: Date;
   updatedAt: Date;
@@ -27,6 +28,7 @@ const externalGrievanceSchema = new Schema<IExternalGrievance>({
   externalComplaintId: { type: String, index: true }, // Not required initially, populated after sync
   mobile: { type: String, required: true, index: true },
   status: { type: String, required: true, default: "OPEN", index: true },
+  createdBy: { type: Schema.Types.ObjectId, ref: 'User', index: true },
   
   // 2. SCHEMALESS PAYLOAD (Stores direct values, no ObjectId references)
   departmentPayload: { type: Schema.Types.Mixed, required: true },

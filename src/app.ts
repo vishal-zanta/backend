@@ -21,6 +21,8 @@ import indexRoutes from "./modules/main/index.routes.js";
 import { auditTrailMiddleware } from "./middlewares/auditTrail.middleware.js";
 import { initAuditWorker } from "./modules/audit/audit.worker.js";
 import { initSmsWorkers } from "./modules/sms/sms.worker.js";
+import { initTelephonyWorker } from "./modules/avaya/telephony.worker.js";
+import { startTelephonyIngestion } from "./modules/avaya/telephony.ingest.js";
 
 // Cronjobs
 import { initCronJobs } from "./cronjobs/escalation.cron.js";
@@ -54,6 +56,10 @@ initAuditWorker();
 
 // Initialize BullMQ SMS Workers (OTP, Internal Officer, Citizen)
 initSmsWorkers();
+
+// Initialize BullMQ Telephony Worker & Redis Queue Ingest
+initTelephonyWorker();
+startTelephonyIngestion();
 
 // Initialize Cron Jobs
 initCronJobs();

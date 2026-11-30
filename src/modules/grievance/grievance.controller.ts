@@ -16,14 +16,17 @@ import { Service } from "../services/service.model.js";
 import { Department } from "../departments/department.model.js";
 import { OfficerTagging } from "../officerTagging/officerTagging.model.js";
 import { TimelineService } from "../timeline/timeline.service.js";
+import { Timeline } from "../timeline/timeline.model.js";
 import { timelineTemplates } from "../timeline/timeline.template.js";
 import { GrievanceAnalyticLog } from "./grievanceAnalyticLog.model.js";
 import { ComplaintSource } from "../complaintSource/complaintSource.model.js";
+import moment from "moment";
 import {
   createGrievanceSchema,
   createGrievanceByAgentSchema,
   submitFeedbackSchema,
   reopenGrievanceSchema,
+  cceDashboardAnalyticsQuerySchema,
 } from "./grievance.validation.js";
 import { User } from "../users/user.model.js";
 import { FieldVisit } from "../fieldVisit/fieldVisit.model.js";
@@ -1208,9 +1211,76 @@ export class GrievanceController {
   /**
    * Get dashboard analytics for CCE
    */
+  /**
+   * Get CCE dashboard analytics for grievances created by CCE
+   * Returns:
+   * - Total grievances count created by the CCE
+   * - Internal count & grouped by source channel
+   * - External count & grouped by external department
+   * - Combined sourceWiseComplaints for UI charts
+   */
   static getCCEDashboardAnalytics = asyncHandler(
     async (req: Request, res: Response) => {
-      const pipeline = [
+      const { period, agentId, recentCallsLimit } = cceDashboardAnalyticsQuerySchema.parse(req.query);
+
+      const userRoles = (req as any).user?.roles || [];
+      const userId = (req as any).user?._id || (req as any).user?.id;
+
+      const isAdmin = userRoles.some((r: any) => r.level === "Admin");
+      const isSupervisor = userRoles.some((r: any) => r.level === "Supervisor");
+      const isCCE = userRoles.some((r: any) => r.level === "CCE");
+
+      let targetAgentIds: mongoose.Types.ObjectId[] = [];
+      if (isCCE) {
+        targetAgentIds = [new mongoose.Types.ObjectId(userId)];
+      } else if (agentId) {
+        targetAgentIds = [new mongoose.Types.ObjectId(agentId)];
+      } else if (isSupervisor) {
+        const cces = await User.find({ supervisor: userId }).select("_id");
+        targetAgentIds = [
+          ...cces.map((c) => c._id),
+          new mongoose.Types.ObjectId(userId),
+        ];
+      } else if (isAdmin) {
+        // If Admin requests without agentId, target all agents
+        targetAgentIds = [];
+      } else {
+        targetAgentIds = [new mongoose.Types.ObjectId(userId)];
+      }
+
+      // Date range filter
+      let dateFilter: any = {};
+      if (period === "daily") {
+        dateFilter = {
+          createdAt: {
+            $gte: moment().startOf("day").toDate(),
+            $lte: moment().endOf("day").toDate(),
+          },
+        };
+      } else if (period === "weekly") {
+        dateFilter = {
+          createdAt: {
+            $gte: moment().startOf("isoWeek").toDate(),
+            $lte: moment().endOf("isoWeek").toDate(),
+          },
+        };
+      } else if (period === "monthly") {
+        dateFilter = {
+          createdAt: {
+            $gte: moment().startOf("month").toDate(),
+            $lte: moment().endOf("month").toDate(),
+          },
+        };
+      }
+
+      // 1. Internal Grievances
+      const internalMatch: any = { ...dateFilter };
+      if (targetAgentIds.length > 0) {
+        internalMatch.createdBy = { $in: targetAgentIds };
+      }
+
+      const internalPipeline: mongoose.PipelineStage[] = [
+        { $match: internalMatch },
         {
           $group: {
             _id: "$channel",
@@ -1219,7 +1289,7 @@ export class GrievanceController {
         },
         {
           $lookup: {
-            from: "complaintsources", // Check Mongoose collection name (usually lowercase plural)
+            from: "complaintsources",
             localField: "_id",
             foreignField: "_id",
             as: "sourceData",
@@ -1234,22 +1304,141 @@ export class GrievanceController {
         {
           $project: {
             sourceId: "$_id",
-            sourceName: { $ifNull: ["$sourceData.title", "Unknown"] },
+            sourceName: { $ifNull: ["$sourceData.title", "Direct / Internal"] },
             count: 1,
             _id: 0,
           },
         },
+        { $sort: { count: -1 as const } },
       ];
 
-      const sourceWiseComplaints = await Grievance.aggregate(pipeline);
+      const internalBySource = await Grievance.aggregate(internalPipeline);
+      const internalTotal = internalBySource.reduce((acc, curr) => acc + curr.count, 0);
+
+      // 2. External Grievances
+      let externalMatch: any = { ...dateFilter };
+      if (targetAgentIds.length > 0) {
+        const timelineEvents = await Timeline.find({
+          type: "COMPLAINT_REGISTERED",
+          "actor.id": { $in: targetAgentIds },
+        })
+          .select("grievance")
+          .lean();
+
+        const timelineIds = timelineEvents.map((e) => e.grievance);
+
+        externalMatch.$or = [
+          { createdBy: { $in: targetAgentIds } },
+          { _id: { $in: timelineIds } },
+        ];
+      }
+
+      const externalDeptPipeline: mongoose.PipelineStage[] = [
+        { $match: externalMatch },
+        {
+          $group: {
+            _id: "$departmentCode",
+            count: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            departmentCode: "$_id",
+            count: 1,
+            _id: 0,
+          },
+        },
+        { $sort: { count: -1 as const } },
+      ];
+
+      const externalByDepartment = await ExternalGrievance.aggregate(externalDeptPipeline);
+      const externalTotal = externalByDepartment.reduce((acc, curr) => acc + curr.count, 0);
+
+      // 3. Combined source-wise list for UI charts (ModeWiseComplaintsChart)
+      const sourceWiseComplaints = [
+        ...internalBySource.map((s) => ({
+          name: s.sourceName,
+          sourceName: s.sourceName,
+          sourceId: s.sourceId,
+          count: s.count,
+          type: "INTERNAL",
+        })),
+        ...externalByDepartment.map((d) => ({
+          name: `External - ${d.departmentCode}`,
+          sourceName: `External - ${d.departmentCode}`,
+          departmentCode: d.departmentCode,
+          count: d.count,
+          type: "EXTERNAL",
+        })),
+      ];
+
+      // 4. Recent Calls for this CCE (default last 4)
+      let callAgentFilter: any = {};
+      if (targetAgentIds.length > 0) {
+        callAgentFilter.agent = { $in: targetAgentIds };
+      }
+      const recentDocs = await Call.find(callAgentFilter)
+        .populate("agent", "name userCode")
+        .populate("complaintId", "grievanceId status")
+        .sort({ createdAt: -1 })
+        .limit(recentCallsLimit || 4)
+        .lean();
+
+      const recentCalls = recentDocs.map((c: any) => {
+        let formattedDuration = c.duration || "0s";
+        if (c.durationSeconds && c.durationSeconds > 0) {
+          const mins = Math.floor(c.durationSeconds / 60);
+          const secs = c.durationSeconds % 60;
+          formattedDuration = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+        } else if (typeof c.duration === "string" && c.duration.endsWith("s")) {
+          const totalSecs = parseInt(c.duration, 10);
+          if (!isNaN(totalSecs)) {
+            const mins = Math.floor(totalSecs / 60);
+            const secs = totalSecs % 60;
+            formattedDuration = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+          }
+        }
+
+        const time = c.createdAt ? moment(c.createdAt).format("hh:mm A") : "";
+        const complaintId =
+          c.complaintIdString ||
+          c.complaintId?.grievanceId ||
+          (c.complaintId ? String(c.complaintId) : undefined);
+
+        const status = c.complaintId?.status || c.status || "Completed";
+
+        return {
+          id: c.callId,
+          callId: c.callId,
+          time,
+          agent: c.agent?.name || "",
+          duration: formattedDuration,
+          complaintId: complaintId || null,
+          disposition: c.disposition || "Call ended",
+          status,
+          callType: c.callType || "Inbound",
+          createdAt: c.createdAt,
+        };
+      });
 
       return new ApiResponse({
         res,
         status: 200,
         data: {
+          totalGrievances: internalTotal + externalTotal,
+          period,
+          internal: {
+            total: internalTotal,
+            bySource: internalBySource,
+          },
+          external: {
+            total: externalTotal,
+            byDepartment: externalByDepartment,
+          },
           sourceWiseComplaints,
+          recentCalls,
         },
-        message: "CCE dashboard analytics fetched successfully",
+        message: "CCE dashboard grievance analytics fetched successfully",
       });
     },
   );

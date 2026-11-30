@@ -1,5 +1,7 @@
 import { Server as HttpServer } from 'http';
 import { Server, Socket } from 'socket.io';
+import { createAdapter } from '@socket.io/redis-adapter';
+import { createClient } from 'redis';
 import jwt from 'jsonwebtoken';
 import config from './index.js';
 import { User } from '../modules/users/user.model.js';
@@ -14,6 +16,23 @@ export const initSocket = (server: HttpServer) => {
       methods: ['GET', 'POST']
     }
   });
+
+  // Attach Redis Adapter for multi-node cluster broadcasting
+  const redisUrl = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
+  const pubClient = createClient({ url: redisUrl });
+  const subClient = pubClient.duplicate();
+
+  pubClient.on('error', (err) => clog.warn(`[Socket Redis Adapter] PubClient error: ${err.message}`));
+  subClient.on('error', (err) => clog.warn(`[Socket Redis Adapter] SubClient error: ${err.message}`));
+
+  Promise.all([pubClient.connect(), subClient.connect()])
+    .then(() => {
+      io.adapter(createAdapter(pubClient, subClient));
+      clog.info('[Socket] Redis Adapter attached successfully. Cross-node socket broadcasting enabled across all backend instances.');
+    })
+    .catch((err) => {
+      clog.warn(`[Socket] Could not attach Redis Adapter to ${redisUrl}, using local adapter fallback: ${err.message}`);
+    });
 
   // Socket authentication middleware
   io.use((socket: Socket, next) => {
