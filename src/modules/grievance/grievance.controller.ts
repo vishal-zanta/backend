@@ -1614,6 +1614,60 @@ export class GrievanceController {
 
       const now = new Date();
 
+      const isOutsideBiharExpr = {
+        $or: [
+          {
+            $and: [
+              { $ne: [{ $trim: { input: { $ifNull: ["$address.state", ""] } } }, ""] },
+              {
+                $not: {
+                  $regexMatch: {
+                    input: { $trim: { input: { $ifNull: ["$address.state", ""] } } },
+                    regex: /^bihar$/i,
+                  },
+                },
+              },
+            ],
+          },
+          {
+            $and: [
+              { $eq: [{ $trim: { input: { $ifNull: ["$address.state", ""] } } }, ""] },
+              { $ne: [{ $trim: { input: { $ifNull: ["$location.state", ""] } } }, ""] },
+              {
+                $not: {
+                  $regexMatch: {
+                    input: { $trim: { input: { $ifNull: ["$location.state", ""] } } },
+                    regex: /^bihar$/i,
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      const isSeasonalExpr = {
+        $or: [
+          { $eq: ["$classification.isSeasonal", true] },
+          {
+            $and: [
+              { $ne: [{ $trim: { input: { $ifNull: ["$classification.seasonalType", ""] } } }, ""] },
+              { $ne: ["$classification.isSeasonal", false] },
+            ],
+          },
+        ],
+      };
+
+      const seasonalFacetMatch = {
+        $or: [
+          { "classification.isSeasonal": true },
+          {
+            "classification.seasonalType": { $exists: true, $nin: [null, ""] },
+            "classification.isSeasonal": { $ne: false },
+          },
+        ],
+      };
+
       const getMetrics = async (startDate: Date, endDate: Date) => {
         const matchCondition = { createdAt: { $gte: startDate, $lte: endDate } };
         const [stats, extStats] = await Promise.all([
@@ -1706,68 +1760,17 @@ export class GrievanceController {
                 },
                 withinBihar: {
                   $sum: {
-                    $cond: [
-                      {
-                        $or: [
-                          {
-                            $regexMatch: {
-                              input: { $ifNull: ["$address.state", ""] },
-                              regex: /^bihar$/i,
-                            },
-                          },
-                          {
-                            $regexMatch: {
-                              input: { $ifNull: ["$location.state", ""] },
-                              regex: /^bihar$/i,
-                            },
-                          },
-                          {
-                            $gt: [{ $ifNull: ["$location.district", null] }, null],
-                          },
-                        ],
-                      },
-                      1,
-                      0,
-                    ],
+                    $cond: [isOutsideBiharExpr, 0, 1],
                   },
                 },
                 outsideBihar: {
                   $sum: {
-                    $cond: [
-                      {
-                        $and: [
-                          {
-                            $or: [
-                              { $gt: [{ $ifNull: ["$address.state", null] }, null] },
-                              { $gt: [{ $ifNull: ["$location.state", null] }, null] },
-                            ],
-                          },
-                          {
-                            $not: {
-                              $regexMatch: {
-                                input: { $ifNull: ["$address.state", ""] },
-                                regex: /^bihar$/i,
-                              },
-                            },
-                          },
-                          {
-                            $not: {
-                              $regexMatch: {
-                                input: { $ifNull: ["$location.state", ""] },
-                                regex: /^bihar$/i,
-                              },
-                            },
-                          },
-                        ],
-                      },
-                      1,
-                      0,
-                    ],
+                    $cond: [isOutsideBiharExpr, 1, 0],
                   },
                 },
                 seasonalCount: {
                   $sum: {
-                    $cond: [{ $eq: ["$classification.isSeasonal", true] }, 1, 0],
+                    $cond: [isSeasonalExpr, 1, 0],
                   },
                 },
               },
@@ -1855,8 +1858,8 @@ export class GrievanceController {
         currentPeriod,
         previousPeriod,
         fieldVisitsCompletedToday,
-        seasonalByGrievanceType,
-        seasonalBySeasonalType,
+        classificationFacet,
+        grievanceNatureOptions,
       ] = await Promise.all([
         getMetrics(currentStart, currentEnd),
         hasPreviousPeriod && lastStart && lastEnd
@@ -1867,69 +1870,142 @@ export class GrievanceController {
           updatedAt: { $gte: startOfToday, $lte: endOfToday },
         }),
         Grievance.aggregate([
+          { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
           {
-            $match: {
-              createdAt: { $gte: currentStart, $lte: currentEnd },
-              "classification.isSeasonal": true,
+            $facet: {
+              byGrievanceType: [
+                {
+                  $group: {
+                    _id: "$classification.nature",
+                    count: { $sum: 1 },
+                    seasonalCount: {
+                      $sum: { $cond: [isSeasonalExpr, 1, 0] },
+                    },
+                  },
+                },
+                {
+                  $lookup: {
+                    from: "options",
+                    localField: "_id",
+                    foreignField: "_id",
+                    as: "natureDetails",
+                  },
+                },
+                {
+                  $unwind: {
+                    path: "$natureDetails",
+                    preserveNullAndEmptyArrays: true,
+                  },
+                },
+                {
+                  $project: {
+                    _id: 1,
+                    name: { $ifNull: ["$natureDetails.title", "Other"] },
+                    titleHindi: "$natureDetails.titleHindi",
+                    value: "$natureDetails.value",
+                    count: 1,
+                    seasonalCount: 1,
+                  },
+                },
+                { $sort: { count: -1 } },
+              ],
+              seasonalByGrievanceType: [
+                { $match: seasonalFacetMatch },
+                {
+                  $group: {
+                    _id: "$classification.nature",
+                    count: { $sum: 1 },
+                  },
+                },
+                {
+                  $lookup: {
+                    from: "options",
+                    localField: "_id",
+                    foreignField: "_id",
+                    as: "natureDetails",
+                  },
+                },
+                {
+                  $unwind: {
+                    path: "$natureDetails",
+                    preserveNullAndEmptyArrays: true,
+                  },
+                },
+                {
+                  $project: {
+                    _id: 1,
+                    name: { $ifNull: ["$natureDetails.title", "Other"] },
+                    titleHindi: "$natureDetails.titleHindi",
+                    value: "$natureDetails.value",
+                    count: 1,
+                  },
+                },
+                { $sort: { count: -1 } },
+              ],
+              seasonalBySeasonalType: [
+                { $match: seasonalFacetMatch },
+                {
+                  $group: {
+                    _id: {
+                      $cond: [
+                        {
+                          $eq: [
+                            { $trim: { input: { $ifNull: ["$classification.seasonalType", ""] } } },
+                            "",
+                          ],
+                        },
+                        "Unspecified",
+                        "$classification.seasonalType",
+                      ],
+                    },
+                    count: { $sum: 1 },
+                  },
+                },
+                {
+                  $project: {
+                    _id: 0,
+                    type: "$_id",
+                    count: 1,
+                  },
+                },
+                { $sort: { count: -1 } },
+              ],
             },
           },
-          {
-            $group: {
-              _id: "$classification.nature",
-              count: { $sum: 1 },
-            },
-          },
-          {
-            $lookup: {
-              from: "options",
-              localField: "_id",
-              foreignField: "_id",
-              as: "natureDetails",
-            },
-          },
-          {
-            $unwind: {
-              path: "$natureDetails",
-              preserveNullAndEmptyArrays: true,
-            },
-          },
-          {
-            $project: {
-              _id: 1,
-              name: { $ifNull: ["$natureDetails.title", "Other"] },
-              count: 1,
-            },
-          },
-          { $sort: { count: -1 } },
         ]),
-        Grievance.aggregate([
-          {
-            $match: {
-              createdAt: { $gte: currentStart, $lte: currentEnd },
-              "classification.isSeasonal": true,
-            },
-          },
-          {
-            $group: {
-              _id: { $ifNull: ["$classification.seasonalType", "Unspecified"] },
-              count: { $sum: 1 },
-            },
-          },
-          {
-            $project: {
-              _id: 0,
-              type: "$_id",
-              count: 1,
-            },
-          },
-          { $sort: { count: -1 } },
-        ]),
+        Option.find({ type: "Grievance Nature", active: true })
+          .select("_id title titleHindi value")
+          .lean(),
       ]);
 
-      const seasonalTotal = seasonalByGrievanceType.reduce(
-        (acc: number, curr: any) => acc + (curr.count || 0),
-        0,
+      const facetResult = classificationFacet[0] || {
+        byGrievanceType: [],
+        seasonalByGrievanceType: [],
+        seasonalBySeasonalType: [],
+      };
+
+      const seenNatureIds = new Set(
+        (facetResult.byGrievanceType || [])
+          .filter((item: any) => item._id)
+          .map((item: any) => item._id.toString()),
       );
+      const byGrievanceType = [
+        ...(facetResult.byGrievanceType || []),
+        ...grievanceNatureOptions
+          .filter((opt: any) => !seenNatureIds.has(opt._id.toString()))
+          .map((opt: any) => ({
+            _id: opt._id,
+            name: opt.title,
+            titleHindi: opt.titleHindi,
+            value: opt.value,
+            count: 0,
+            seasonalCount: 0,
+          })),
+      ];
+
+      const seasonalByGrievanceType = facetResult.seasonalByGrievanceType || [];
+      const seasonalBySeasonalType = facetResult.seasonalBySeasonalType || [];
+      const seasonalTotal = currentPeriod.seasonalComplaints;
 
       // Attach fieldVisitsCompletedToday directly to currentPeriod for convenience
       (currentPeriod as any).fieldVisitsCompletedToday = fieldVisitsCompletedToday;
@@ -2242,6 +2318,7 @@ export class GrievanceController {
             currentPeriod,
             previousPeriod,
             fieldVisitsCompletedToday,
+            byGrievanceType,
             seasonalComplaints: seasonalSummary,
             geographicDistribution,
           },
@@ -2251,6 +2328,7 @@ export class GrievanceController {
               resolved: trendResolved,
             },
             bySubservice,
+            byGrievanceType,
             byDistrict,
             byBlock,
             bySource,
@@ -2258,6 +2336,7 @@ export class GrievanceController {
             geographicDistribution,
           },
           fieldVisitsCompletedToday,
+          byGrievanceType,
           seasonalComplaints: seasonalSummary,
           geographicDistribution,
           byBlock,

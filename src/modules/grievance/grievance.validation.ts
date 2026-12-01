@@ -191,6 +191,9 @@ export const grievanceSchema = z.object({
     nature: z.string().min(1, "Grievance type is required"),
     service: mongoId,
     department: mongoId,
+    scheme: optionalText.or(z.literal("")).nullable(),
+    isSeasonal: optionalBoolean,
+    seasonalType: optionalText.or(z.literal("")).nullable(),
   }),
   evidence: z.object({
     details: z
