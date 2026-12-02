@@ -33,6 +33,7 @@ import translateRoutes from "../translate/translate.routes.js";
 import avayaRoutes from "../avaya/avaya.routes.js";
 import callRoutes from "../call/call.routes.js";
 import checkRoutes from "../checks/check.routes.js";
+import operationalDashboardRoutes from "../operationalDashboard/operationalDashboard.routes.js";
 const router = Router();
 
 router.use("/", healthRoutes);
@@ -69,5 +70,6 @@ router.use("/emails", emailRoutes);
 router.use("/translate", translateRoutes);
 router.use("/telephony", avayaRoutes);
 router.use("/calls", callRoutes);
+router.use("/operational-dashboard", operationalDashboardRoutes);
 
 export default router;

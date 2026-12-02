@@ -147,10 +147,10 @@ export function resolveDashboardDateRange(query: {
     }
     case "monthly":
     case "month": {
-      const currentStart = moment().subtract(1, "month").toDate();
-      const currentEnd = now;
-      const lastStart = moment().subtract(2, "months").toDate();
-      const lastEnd = currentStart;
+      const currentStart = moment().subtract(29, "days").startOf("day").toDate();
+      const currentEnd = moment().endOf("day").toDate();
+      const lastStart = moment().subtract(59, "days").startOf("day").toDate();
+      const lastEnd = moment().subtract(30, "days").endOf("day").toDate();
       return {
         currentStart,
         currentEnd,
@@ -163,10 +163,10 @@ export function resolveDashboardDateRange(query: {
     }
     case "yearly":
     case "year": {
-      const currentStart = moment().subtract(1, "year").toDate();
-      const currentEnd = now;
-      const lastStart = moment().subtract(2, "years").toDate();
-      const lastEnd = currentStart;
+      const currentStart = moment().subtract(11, "months").startOf("month").toDate();
+      const currentEnd = moment().endOf("day").toDate();
+      const lastStart = moment().subtract(23, "months").startOf("month").toDate();
+      const lastEnd = moment().subtract(12, "months").endOf("month").toDate();
       return {
         currentStart,
         currentEnd,
@@ -194,10 +194,10 @@ export function resolveDashboardDateRange(query: {
     case "weekly":
     case "week":
     default: {
-      const currentStart = moment().subtract(7, "days").toDate();
-      const currentEnd = now;
-      const lastStart = moment().subtract(14, "days").toDate();
-      const lastEnd = currentStart;
+      const currentStart = moment().subtract(6, "days").startOf("day").toDate();
+      const currentEnd = moment().endOf("day").toDate();
+      const lastStart = moment().subtract(13, "days").startOf("day").toDate();
+      const lastEnd = moment().subtract(7, "days").endOf("day").toDate();
       return {
         currentStart,
         currentEnd,
@@ -209,6 +209,72 @@ export function resolveDashboardDateRange(query: {
       };
     }
   }
+}
+
+interface TrendBucket {
+  key: string;
+  label: string;
+}
+
+/**
+ * Generates an ordered, gap-free list of time buckets matching `formatStr`
+ * so line graphs show every day/hour/month in the selected filter (including 0s).
+ */
+function buildDashboardTrendBuckets(
+  currentStart: Date,
+  currentEnd: Date,
+  formatStr: string,
+  filterName: string,
+  observedKeys: string[],
+): TrendBucket[] {
+  const buckets: TrendBucket[] = [];
+
+  if (formatStr === "%Y-%m-%d %H:00") {
+    const cur = moment(currentStart).utcOffset("+05:30").startOf("hour");
+    const end = moment(currentEnd).utcOffset("+05:30").startOf("hour");
+    while (cur.isSameOrBefore(end)) {
+      buckets.push({
+        key: cur.format("YYYY-MM-DD HH:00"),
+        label: cur.format("HH:00"),
+      });
+      cur.add(1, "hour");
+    }
+    return buckets;
+  }
+
+  if (formatStr === "%Y-%m") {
+    const end = moment(currentEnd).utcOffset("+05:30").startOf("month");
+    let cur = moment(currentStart).utcOffset("+05:30").startOf("month");
+
+    if (filterName === "lifetime") {
+      const sortedKeys = observedKeys.filter(Boolean).sort();
+      cur = sortedKeys.length > 0
+        ? moment(sortedKeys[0], "YYYY-MM").startOf("month")
+        : moment(end);
+    }
+
+    const totalMonths = end.diff(cur, "months") + 1;
+    while (cur.isSameOrBefore(end, "month")) {
+      buckets.push({
+        key: cur.format("YYYY-MM"),
+        label: totalMonths > 12 ? cur.format("MMM YYYY") : cur.format("MMM"),
+      });
+      cur.add(1, "month");
+    }
+    return buckets;
+  }
+
+  // Default: daily buckets ("%Y-%m-%d")
+  const cur = moment(currentStart).utcOffset("+05:30").startOf("day");
+  const end = moment(currentEnd).utcOffset("+05:30").startOf("day");
+  while (cur.isSameOrBefore(end, "day")) {
+    buckets.push({
+      key: cur.format("YYYY-MM-DD"),
+      label: cur.format("DD MMM"),
+    });
+    cur.add(1, "day");
+  }
+  return buckets;
 }
 
 export class GrievanceController {
@@ -1658,19 +1724,11 @@ export class GrievanceController {
         ],
       };
 
-      const seasonalFacetMatch = {
-        $or: [
-          { "classification.isSeasonal": true },
-          {
-            "classification.seasonalType": { $exists: true, $nin: [null, ""] },
-            "classification.isSeasonal": { $ne: false },
-          },
-        ],
-      };
+      const seasonalFacetMatch = { $expr: isSeasonalExpr };
 
       const getMetrics = async (startDate: Date, endDate: Date) => {
         const matchCondition = { createdAt: { $gte: startDate, $lte: endDate } };
-        const [stats, extStats] = await Promise.all([
+        const [stats, extStats, fieldVisitsCount, fieldVisitsCompletedCount] = await Promise.all([
           Grievance.aggregate([
             { $match: matchCondition },
             {
@@ -1804,6 +1862,13 @@ export class GrievanceController {
               },
             },
           ]),
+          FieldVisit.countDocuments({
+            createdAt: { $gte: startDate, $lte: endDate },
+          }),
+          FieldVisit.countDocuments({
+            status: "COMPLETED",
+            updatedAt: { $gte: startDate, $lte: endDate },
+          }),
         ]);
 
         const result = stats[0] || {
@@ -1837,6 +1902,7 @@ export class GrievanceController {
 
         return {
           totalComplaints: combinedTotal,
+          internalComplaints: result.total,
           active: combinedActive,
           resolved: combinedResolved,
           escalated: result.escalated,
@@ -1848,6 +1914,9 @@ export class GrievanceController {
           withinBihar: result.withinBihar + extResult.total,
           outsideBihar: result.outsideBihar,
           seasonalComplaints: result.seasonalCount,
+          nonSeasonalComplaints: Math.max(0, result.total - result.seasonalCount),
+          fieldVisits: fieldVisitsCount,
+          fieldVisitsCompleted: fieldVisitsCompletedCount,
         };
       };
 
@@ -1905,39 +1974,9 @@ export class GrievanceController {
                     value: "$natureDetails.value",
                     count: 1,
                     seasonalCount: 1,
-                  },
-                },
-                { $sort: { count: -1 } },
-              ],
-              seasonalByGrievanceType: [
-                { $match: seasonalFacetMatch },
-                {
-                  $group: {
-                    _id: "$classification.nature",
-                    count: { $sum: 1 },
-                  },
-                },
-                {
-                  $lookup: {
-                    from: "options",
-                    localField: "_id",
-                    foreignField: "_id",
-                    as: "natureDetails",
-                  },
-                },
-                {
-                  $unwind: {
-                    path: "$natureDetails",
-                    preserveNullAndEmptyArrays: true,
-                  },
-                },
-                {
-                  $project: {
-                    _id: 1,
-                    name: { $ifNull: ["$natureDetails.title", "Other"] },
-                    titleHindi: "$natureDetails.titleHindi",
-                    value: "$natureDetails.value",
-                    count: 1,
+                    nonSeasonalCount: {
+                      $subtract: ["$count", "$seasonalCount"],
+                    },
                   },
                 },
                 { $sort: { count: -1 } },
@@ -1947,16 +1986,22 @@ export class GrievanceController {
                 {
                   $group: {
                     _id: {
-                      $cond: [
-                        {
-                          $eq: [
-                            { $trim: { input: { $ifNull: ["$classification.seasonalType", ""] } } },
-                            "",
+                      $let: {
+                        vars: {
+                          trimmedType: {
+                            $trim: {
+                              input: { $ifNull: ["$classification.seasonalType", ""] },
+                            },
+                          },
+                        },
+                        in: {
+                          $cond: [
+                            { $eq: ["$$trimmedType", ""] },
+                            "Unspecified",
+                            "$$trimmedType",
                           ],
                         },
-                        "Unspecified",
-                        "$classification.seasonalType",
-                      ],
+                      },
                     },
                     count: { $sum: 1 },
                   },
@@ -1980,7 +2025,6 @@ export class GrievanceController {
 
       const facetResult = classificationFacet[0] || {
         byGrievanceType: [],
-        seasonalByGrievanceType: [],
         seasonalBySeasonalType: [],
       };
 
@@ -2000,22 +2044,33 @@ export class GrievanceController {
             value: opt.value,
             count: 0,
             seasonalCount: 0,
+            nonSeasonalCount: 0,
           })),
       ];
 
-      const seasonalByGrievanceType = facetResult.seasonalByGrievanceType || [];
-      const seasonalBySeasonalType = facetResult.seasonalBySeasonalType || [];
+      const bySeasonalType = facetResult.seasonalBySeasonalType || [];
       const seasonalTotal = currentPeriod.seasonalComplaints;
+      const nonSeasonalTotal = currentPeriod.nonSeasonalComplaints;
 
       // Attach fieldVisitsCompletedToday directly to currentPeriod for convenience
       (currentPeriod as any).fieldVisitsCompletedToday = fieldVisitsCompletedToday;
 
-      const [trendRaisedInternal, trendRaisedExternal] = await Promise.all([
+      const [
+        trendRaisedInternal,
+        trendRaisedExternal,
+        trendFieldVisitsRaw,
+      ] = await Promise.all([
         Grievance.aggregate([
           { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
           {
             $group: {
-              _id: { $dateToString: { format: formatStr, date: "$createdAt" } },
+              _id: {
+                $dateToString: {
+                  format: formatStr,
+                  date: "$createdAt",
+                  timezone: "+05:30",
+                },
+              },
               count: { $sum: 1 },
             },
           },
@@ -2024,10 +2079,63 @@ export class GrievanceController {
           { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
           {
             $group: {
-              _id: { $dateToString: { format: formatStr, date: "$createdAt" } },
+              _id: {
+                $dateToString: {
+                  format: formatStr,
+                  date: "$createdAt",
+                  timezone: "+05:30",
+                },
+              },
               count: { $sum: 1 },
             },
           },
+        ]),
+        FieldVisit.aggregate([
+          { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: formatStr,
+                  date: "$createdAt",
+                  timezone: "+05:30",
+                },
+              },
+              count: { $sum: 1 },
+              completed: {
+                $sum: { $cond: [{ $eq: ["$status", "COMPLETED"] }, 1, 0] },
+              },
+              pending: {
+                $sum: { $cond: [{ $eq: ["$status", "PENDING"] }, 1, 0] },
+              },
+              scheduled: {
+                $sum: { $cond: [{ $eq: ["$status", "SCHEDULED"] }, 1, 0] },
+              },
+              inProgress: {
+                $sum: { $cond: [{ $eq: ["$status", "IN_PROGRESS"] }, 1, 0] },
+              },
+              cancelled: {
+                $sum: { $cond: [{ $eq: ["$status", "CANCELLED"] }, 1, 0] },
+              },
+              notApplicable: {
+                $sum: { $cond: [{ $eq: ["$status", "NOT_APPLICABLE"] }, 1, 0] },
+              },
+            },
+          },
+          {
+            $project: {
+              _id: 1,
+              date: "$_id",
+              count: 1,
+              completed: 1,
+              pending: 1,
+              scheduled: 1,
+              inProgress: 1,
+              cancelled: 1,
+              notApplicable: 1,
+            },
+          },
+          { $sort: { _id: 1 } },
         ]),
       ]);
 
@@ -2044,9 +2152,6 @@ export class GrievanceController {
           (trendRaisedMap.get(item._id) || 0) + item.count,
         );
       }
-      const trendRaised = Array.from(trendRaisedMap.entries())
-        .map(([_id, count]) => ({ _id, count }))
-        .sort((a, b) => a._id.localeCompare(b._id));
 
       const [trendResolvedInternal, trendResolvedExternal] = await Promise.all([
         Grievance.aggregate([
@@ -2058,7 +2163,13 @@ export class GrievanceController {
           },
           {
             $group: {
-              _id: { $dateToString: { format: formatStr, date: "$updatedAt" } },
+              _id: {
+                $dateToString: {
+                  format: formatStr,
+                  date: "$updatedAt",
+                  timezone: "+05:30",
+                },
+              },
               count: { $sum: 1 },
             },
           },
@@ -2072,7 +2183,13 @@ export class GrievanceController {
           },
           {
             $group: {
-              _id: { $dateToString: { format: formatStr, date: "$updatedAt" } },
+              _id: {
+                $dateToString: {
+                  format: formatStr,
+                  date: "$updatedAt",
+                  timezone: "+05:30",
+                },
+              },
               count: { $sum: 1 },
             },
           },
@@ -2092,9 +2209,54 @@ export class GrievanceController {
           (trendResolvedMap.get(item._id) || 0) + item.count,
         );
       }
-      const trendResolved = Array.from(trendResolvedMap.entries())
-        .map(([_id, count]) => ({ _id, count }))
-        .sort((a, b) => a._id.localeCompare(b._id));
+
+      const trendFieldVisitsMap = new Map<string, any>(
+        trendFieldVisitsRaw.map((item: any) => [item._id, item]),
+      );
+
+      const observedTrendKeys = [
+        ...Array.from(trendRaisedMap.keys()),
+        ...Array.from(trendResolvedMap.keys()),
+        ...Array.from(trendFieldVisitsMap.keys()),
+      ];
+
+      const trendBuckets = buildDashboardTrendBuckets(
+        currentStart,
+        currentEnd,
+        formatStr,
+        filterName,
+        observedTrendKeys,
+      );
+
+      const trendRaised = trendBuckets.map(({ key, label }) => ({
+        _id: key,
+        date: key,
+        label,
+        count: trendRaisedMap.get(key) || 0,
+      }));
+
+      const trendResolved = trendBuckets.map(({ key, label }) => ({
+        _id: key,
+        date: key,
+        label,
+        count: trendResolvedMap.get(key) || 0,
+      }));
+
+      const trendFieldVisits = trendBuckets.map(({ key, label }) => {
+        const hit = trendFieldVisitsMap.get(key);
+        return {
+          _id: key,
+          date: key,
+          label,
+          count: hit?.count || 0,
+          completed: hit?.completed || 0,
+          pending: hit?.pending || 0,
+          scheduled: hit?.scheduled || 0,
+          inProgress: hit?.inProgress || 0,
+          cancelled: hit?.cancelled || 0,
+          notApplicable: hit?.notApplicable || 0,
+        };
+      });
 
       const bySubservice = await Grievance.aggregate([
         { $match: { createdAt: { $gte: currentStart, $lte: currentEnd } } },
@@ -2296,8 +2458,9 @@ export class GrievanceController {
 
       const seasonalSummary = {
         total: seasonalTotal,
-        byGrievanceType: seasonalByGrievanceType,
-        bySeasonalType: seasonalBySeasonalType,
+        nonSeasonal: nonSeasonalTotal,
+        allTotal: currentPeriod.internalComplaints,
+        bySeasonalType,
       };
 
       const geographicDistribution = {
@@ -2319,6 +2482,7 @@ export class GrievanceController {
             previousPeriod,
             fieldVisitsCompletedToday,
             byGrievanceType,
+            bySeasonalType,
             seasonalComplaints: seasonalSummary,
             geographicDistribution,
           },
@@ -2326,9 +2490,11 @@ export class GrievanceController {
             trend: {
               raised: trendRaised,
               resolved: trendResolved,
+              fieldVisits: trendFieldVisits,
             },
             bySubservice,
             byGrievanceType,
+            bySeasonalType,
             byDistrict,
             byBlock,
             bySource,
@@ -2337,6 +2503,7 @@ export class GrievanceController {
           },
           fieldVisitsCompletedToday,
           byGrievanceType,
+          bySeasonalType,
           seasonalComplaints: seasonalSummary,
           geographicDistribution,
           byBlock,
