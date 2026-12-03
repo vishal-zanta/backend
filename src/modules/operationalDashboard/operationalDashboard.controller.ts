@@ -18,9 +18,12 @@ import {
   ccePerformanceQuerySchema,
   citizenInteractionQuerySchema,
   grievanceManagementQuerySchema,
+  performanceDashboardQuerySchema,
   resolveOperationalDateRange,
   resolvePeakHoursWindow,
+  slaPerformanceQuerySchema,
 } from "./operationalDashboard.dto.js";
+import { PerformanceDashboardService } from "./performanceDashboard.service.js";
 
 const IST_TIMEZONE = "+05:30";
 const FIFTEEN_MINUTES_SECONDS = 15 * 60;
@@ -1777,6 +1780,279 @@ export class OperationalDashboardController {
           },
         },
         message: "Citizen interaction analytics fetched successfully",
+      });
+    },
+  );
+
+  /**
+   * Get SLA Performance analytics for the Operational Dashboard.
+   * Returns overall complaint counts within SLA, beyond SLA, and SLA compliance rate
+   * for current and previous periods, plus a per-service breakdown (with department name)
+   * for services that have complaints in the filtered window.
+   * Supports date filters (today, weekly, monthly, custom) and department filter.
+   */
+  static getSlaPerformance = asyncHandler(
+    async (req: Request, res: Response) => {
+      const validatedQuery = parseValidatedQuery(
+        slaPerformanceQuerySchema,
+        req.query,
+      );
+
+      const {
+        currentStart,
+        currentEnd,
+        lastStart,
+        lastEnd,
+        hasPreviousPeriod,
+        filterName,
+      } = resolveOperationalDateRange(validatedQuery);
+
+      const departmentTokens =
+        validatedQuery.department &&
+        validatedQuery.department.toLowerCase() !== "all"
+          ? validatedQuery.department
+              .split(",")
+              .map((id) => id.trim())
+              .filter(Boolean)
+          : [];
+      const departmentObjectIds = departmentTokens.map(
+        (id) => new mongoose.Types.ObjectId(id),
+      );
+
+      const now = new Date();
+      const resolvedStatuses = ["RESOLVED", "CLOSED"];
+      const loggedEscalatedIds = await GrievanceAnalyticLog.distinct(
+        "grievance",
+        { action: "ESCALATED" },
+      );
+
+      const effectiveDeadlineExpr = {
+        $ifNull: ["$slaDeadline", { $ifNull: ["$slaEndDate", null] }],
+      };
+      const escalatedConditions: Record<string, unknown>[] = [
+        { $eq: ["$status", "ESCALATED"] },
+        { $gt: [{ $ifNull: ["$escalationLevel", 0] }, 0] },
+      ];
+      if (loggedEscalatedIds.length > 0) {
+        escalatedConditions.push({ $in: ["$_id", loggedEscalatedIds] });
+      }
+      const notEscalatedExpr = { $not: [{ $or: escalatedConditions }] };
+
+      const isWithinSlaExpr = {
+        $cond: [
+          { $gt: [effectiveDeadlineExpr, null] },
+          {
+            $cond: [
+              { $in: ["$status", resolvedStatuses] },
+              {
+                $and: [
+                  notEscalatedExpr,
+                  {
+                    $lte: [
+                      { $ifNull: ["$resolvedAt", "$updatedAt"] },
+                      effectiveDeadlineExpr,
+                    ],
+                  },
+                ],
+              },
+              {
+                $and: [
+                  notEscalatedExpr,
+                  { $gte: [effectiveDeadlineExpr, now] },
+                ],
+              },
+            ],
+          },
+          notEscalatedExpr,
+        ],
+      };
+
+      const buildMatch = (startDate: Date, endDate: Date) => {
+        const match: Record<string, unknown> = {
+          createdAt: { $gte: startDate, $lte: endDate },
+        };
+        if (departmentObjectIds.length > 0) {
+          match["classification.department"] = { $in: departmentObjectIds };
+        }
+        return match;
+      };
+
+      const getPeriodSlaMetrics = async (startDate: Date, endDate: Date) => {
+        const rows = await Grievance.aggregate([
+          { $match: buildMatch(startDate, endDate) },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: 1 },
+              withinSla: { $sum: { $cond: [isWithinSlaExpr, 1, 0] } },
+              beyondSla: { $sum: { $cond: [isWithinSlaExpr, 0, 1] } },
+            },
+          },
+        ]);
+
+        const row = rows[0] || { total: 0, withinSla: 0, beyondSla: 0 };
+        const total = row.total || 0;
+        const withinSla = row.withinSla || 0;
+        const beyondSla = row.beyondSla || 0;
+        const complianceRate =
+          total > 0 ? Number(((withinSla / total) * 100).toFixed(1)) : 0;
+
+        return {
+          total,
+          withinSla,
+          beyondSla,
+          complianceRate,
+        };
+      };
+
+      const [currentPeriod, previousPeriod, rawByService] = await Promise.all([
+        getPeriodSlaMetrics(currentStart, currentEnd),
+        hasPreviousPeriod && lastStart && lastEnd
+          ? getPeriodSlaMetrics(lastStart, lastEnd)
+          : Promise.resolve({
+              total: 0,
+              withinSla: 0,
+              beyondSla: 0,
+              complianceRate: 0,
+            }),
+        Grievance.aggregate([
+          { $match: buildMatch(currentStart, currentEnd) },
+          {
+            $group: {
+              _id: "$classification.service",
+              departmentId: { $first: "$classification.department" },
+              total: { $sum: 1 },
+              withinSla: { $sum: { $cond: [isWithinSlaExpr, 1, 0] } },
+              beyondSla: { $sum: { $cond: [isWithinSlaExpr, 0, 1] } },
+            },
+          },
+          {
+            $lookup: {
+              from: "services",
+              localField: "_id",
+              foreignField: "_id",
+              as: "serviceDetails",
+            },
+          },
+          {
+            $unwind: {
+              path: "$serviceDetails",
+              preserveNullAndEmptyArrays: true,
+            },
+          },
+          {
+            $lookup: {
+              from: "departments",
+              let: {
+                deptId: {
+                  $ifNull: ["$serviceDetails.department", "$departmentId"],
+                },
+              },
+              pipeline: [
+                { $match: { $expr: { $eq: ["$_id", "$$deptId"] } } },
+                { $project: { _id: 1, title: 1, titleHindi: 1 } },
+              ],
+              as: "departmentDetails",
+            },
+          },
+          {
+            $unwind: {
+              path: "$departmentDetails",
+              preserveNullAndEmptyArrays: true,
+            },
+          },
+          {
+            $project: {
+              _id: 1,
+              name: { $ifNull: ["$serviceDetails.title", "Unknown"] },
+              titleHindi: "$serviceDetails.titleHindi",
+              departmentId: "$departmentDetails._id",
+              departmentName: {
+                $ifNull: ["$departmentDetails.title", "Unknown"],
+              },
+              departmentNameHindi: "$departmentDetails.titleHindi",
+              withinSla: 1,
+              beyondSla: 1,
+              total: 1,
+            },
+          },
+          { $sort: { total: -1, name: 1 } },
+        ]),
+      ]);
+
+      const byService = rawByService.map((row: any) => {
+        const total = row.total || 0;
+        const withinSla = row.withinSla || 0;
+        const beyondSla = row.beyondSla || 0;
+        const complianceRate =
+          total > 0 ? Number(((withinSla / total) * 100).toFixed(1)) : 0;
+
+        return {
+          _id: row._id,
+          serviceId: row._id,
+          name: row.name || "Unknown",
+          serviceName: row.name || "Unknown",
+          titleHindi: row.titleHindi || "",
+          nameHindi: row.titleHindi || "",
+          departmentId: row.departmentId || null,
+          departmentName: row.departmentName || "Unknown",
+          departmentNameHindi: row.departmentNameHindi || "",
+          withinSla,
+          beyondSla,
+          total,
+          complianceRate,
+        };
+      });
+
+      return new ApiResponse({
+        res,
+        status: 200,
+        data: {
+          filter: filterName,
+          dateRange: {
+            fromDate: moment(currentStart)
+              .utcOffset(IST_TIMEZONE)
+              .format("YYYY-MM-DD"),
+            toDate: moment(currentEnd)
+              .utcOffset(IST_TIMEZONE)
+              .format("YYYY-MM-DD"),
+          },
+          department: departmentTokens.length > 0 ? departmentTokens : "all",
+          metrics: {
+            currentPeriod,
+            previousPeriod,
+          },
+          charts: {
+            byService,
+          },
+        },
+        message: "SLA performance analytics fetched successfully",
+      });
+    },
+  );
+
+  /**
+   * Get Performance Dashboard analytics (SLA compliance, breach rate, avg resolution time,
+   * service-wise & district-wise performance, time-delayed services, escalation levels & by-service,
+   * aging analysis, and officer ranking report).
+   */
+  static getPerformanceDashboard = asyncHandler(
+    async (req: Request, res: Response) => {
+      const validatedQuery = parseValidatedQuery(
+        performanceDashboardQuerySchema,
+        req.query,
+      );
+
+      const data =
+        await PerformanceDashboardService.getPerformanceDashboard(
+          validatedQuery,
+        );
+
+      return new ApiResponse({
+        res,
+        status: 200,
+        data,
+        message: "Performance dashboard analytics fetched successfully",
       });
     },
   );

@@ -1971,6 +1971,7 @@ export class GrievanceController {
                     _id: 1,
                     name: { $ifNull: ["$natureDetails.title", "Other"] },
                     titleHindi: "$natureDetails.titleHindi",
+                    nameHindi: "$natureDetails.titleHindi",
                     value: "$natureDetails.value",
                     count: 1,
                     seasonalCount: 1,
@@ -2041,6 +2042,7 @@ export class GrievanceController {
             _id: opt._id,
             name: opt.title,
             titleHindi: opt.titleHindi,
+            nameHindi: opt.titleHindi,
             value: opt.value,
             count: 0,
             seasonalCount: 0,
@@ -2284,6 +2286,7 @@ export class GrievanceController {
           $project: {
             name: "$serviceDetails.title",
             titleHindi: "$serviceDetails.titleHindi",
+            nameHindi: "$serviceDetails.titleHindi",
             count: 1,
           },
         },
@@ -2327,6 +2330,12 @@ export class GrievanceController {
           $project: {
             _id: 1,
             name: { $ifNull: ["$districtDetails.name_en", "$_id"] },
+            name_local: {
+              $ifNull: ["$districtDetails.name_local", "$districtDetails.nameHindi"],
+            },
+            nameHindi: {
+              $ifNull: ["$districtDetails.name_local", "$districtDetails.nameHindi"],
+            },
             count: "$total",
             total: 1,
             resolved: 1,
@@ -2407,8 +2416,17 @@ export class GrievanceController {
             _id: 1,
             name: { $ifNull: ["$blockDetails.name_en", "$_id"] },
             name_local: "$blockDetails.name_local",
+            nameHindi: {
+              $ifNull: ["$blockDetails.name_local", "$blockDetails.nameHindi"],
+            },
             districtId: 1,
             districtName: "$districtDetails.name_en",
+            districtName_local: {
+              $ifNull: ["$districtDetails.name_local", "$districtDetails.nameHindi"],
+            },
+            districtNameHindi: {
+              $ifNull: ["$districtDetails.name_local", "$districtDetails.nameHindi"],
+            },
             count: "$total",
             total: 1,
             resolved: 1,
@@ -2451,6 +2469,8 @@ export class GrievanceController {
         {
           $project: {
             name: { $ifNull: ["$channelDetails.title", "$_id"] },
+            titleHindi: "$channelDetails.titleHindi",
+            nameHindi: "$channelDetails.titleHindi",
             count: 1,
           },
         },
@@ -2528,6 +2548,7 @@ export class GrievanceController {
       const priority = req.query.priority as string;
       const department = req.query.department as string;
       const departmentCode = req.query.departmentCode as string;
+      const rawDistrict = req.query.district;
 
       let sortObj: any = { createdAt: -1 };
       const sortBy = req.query.sortBy as string;
@@ -2564,13 +2585,39 @@ export class GrievanceController {
       }
 
       const hasDeptFilter = deptTokens.length > 0;
+
+      const districtTokens = Array.isArray(rawDistrict)
+        ? rawDistrict.flatMap((d) => String(d).split(","))
+        : typeof rawDistrict === "string"
+          ? rawDistrict.split(",")
+          : [];
+      const districtIds = districtTokens
+        .map((d) => d.trim())
+        .filter((d) => Boolean(d) && d.toLowerCase() !== "all");
+
+      if (districtIds.length > 0) {
+        const invalidDistrictId = districtIds.find(
+          (id) => !mongoose.isValidObjectId(id) || id.length !== 24,
+        );
+        if (invalidDistrictId) {
+          throw new ApiError({
+            status: 400,
+            message: `Invalid district id: ${invalidDistrictId}`,
+          });
+        }
+        query["location.district"] = {
+          $in: districtIds.map((id) => new mongoose.Types.ObjectId(id)),
+        };
+      }
+
       // All internal grievances matching status/filters are included
       const shouldFetchInternal = true;
-      // feedback=true/false is an internal concept only; skip external in that case
+      // feedback=true/false and district (internal District ObjectId) are internal-only filters; skip external when applied
       const shouldFetchExternal =
         (!hasDeptFilter || extDeptCodes.length > 0) &&
         feedback !== "true" &&
-        feedback !== "false";
+        feedback !== "false" &&
+        districtIds.length === 0;
 
       if (status) {
         query.status = { $in: status.split(",") };

@@ -4,6 +4,30 @@ import { ApiError } from "../../middlewares/errorHandler.js";
 
 const DATE_FORMAT_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const HOUR_FORMAT_REGEX = /^([01]?\d|2[0-3])(:[0-5]\d)?$/;
+const OBJECT_ID_REGEX = /^[0-9a-fA-F]{24}$/;
+
+export const SCORE_WEIGHTS = {
+  resolutionRate: 0.3,
+  quality: 0.25,
+  slaPerformance: 0.2,
+  workload: 0.15,
+  pendingManagement: 0.1,
+} as const;
+
+export const COMPLEXITY_POINTS = {
+  easy: 1,
+  medium: 2,
+  difficult: 5,
+} as const;
+
+const optionalObjectIdOrAll = z
+  .string()
+  .trim()
+  .refine(
+    (val) => !val || val.toLowerCase() === "all" || OBJECT_ID_REGEX.test(val),
+    "Invalid ObjectId format",
+  )
+  .optional();
 
 export const callVolumeTrafficQuerySchema = z.object({
   filter: z
@@ -57,6 +81,85 @@ export type GrievanceManagementQuery = z.infer<typeof grievanceManagementQuerySc
 export const citizenInteractionQuerySchema = grievanceManagementQuerySchema;
 
 export type CitizenInteractionQuery = z.infer<typeof citizenInteractionQuerySchema>;
+
+export const slaPerformanceQuerySchema = grievanceManagementQuerySchema.extend({
+  department: z
+    .string()
+    .trim()
+    .refine(
+      (val) => {
+        if (!val || val.toLowerCase() === "all") return true;
+        return val
+          .split(",")
+          .map((id) => id.trim())
+          .filter(Boolean)
+          .every((id) => /^[0-9a-fA-F]{24}$/.test(id));
+      },
+      "Invalid department ObjectId format",
+    )
+    .optional(),
+});
+
+export type SlaPerformanceQuery = z.infer<typeof slaPerformanceQuerySchema>;
+
+export const officerRankingQuerySchema = z.object({
+  filter: z
+    .enum(["daily", "weekly", "monthly", "yearly", "custom"])
+    .default("monthly"),
+  fromDate: z
+    .string()
+    .trim()
+    .regex(DATE_FORMAT_REGEX, "Invalid fromDate format. Expected YYYY-MM-DD")
+    .optional(),
+  toDate: z
+    .string()
+    .trim()
+    .regex(DATE_FORMAT_REGEX, "Invalid toDate format. Expected YYYY-MM-DD")
+    .optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(10),
+  page: z.coerce.number().int().min(1).default(1),
+  district: optionalObjectIdOrAll,
+  department: optionalObjectIdOrAll,
+  minAssigned: z.coerce.number().int().min(1).max(100).default(5),
+  minResolved: z.coerce.number().int().min(0).max(100).default(2),
+  includeInsufficientData: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((val) => val === "true"),
+});
+
+export type OfficerRankingQuery = z.infer<typeof officerRankingQuerySchema>;
+
+export const performanceDashboardQuerySchema = z.object({
+  filter: z
+    .enum(["today", "daily", "weekly", "monthly", "yearly", "custom"])
+    .default("monthly"),
+  fromDate: z
+    .string()
+    .trim()
+    .regex(DATE_FORMAT_REGEX, "Invalid fromDate format. Expected YYYY-MM-DD")
+    .optional(),
+  toDate: z
+    .string()
+    .trim()
+    .regex(DATE_FORMAT_REGEX, "Invalid toDate format. Expected YYYY-MM-DD")
+    .optional(),
+  district: optionalObjectIdOrAll,
+  department: optionalObjectIdOrAll,
+  rankingLimit: z.coerce.number().int().min(1).max(100).default(10),
+  minAssigned: z.coerce.number().int().min(1).max(100).default(5),
+  minResolved: z.coerce.number().int().min(0).max(100).default(2),
+});
+
+export type PerformanceDashboardQuery = z.infer<
+  typeof performanceDashboardQuerySchema
+>;
+
+export interface RankingDateRange {
+  currentStart: Date;
+  currentEnd: Date;
+  filterName: "daily" | "weekly" | "monthly" | "yearly" | "custom";
+}
 
 export interface OperationalDateRange {
   currentStart: Date;
@@ -254,4 +357,117 @@ export function resolveOperationalDateRange(
       };
     }
   }
+}
+
+/**
+ * Resolves the reporting period window in IST (+05:30) for officer rankings
+ * so all officers are evaluated over the exact same date boundaries.
+ */
+export function resolveRankingDateRange(
+  query: Pick<OfficerRankingQuery, "filter" | "fromDate" | "toDate">,
+): RankingDateRange {
+  const { filter, fromDate, toDate } = query;
+
+  if (fromDate || toDate || filter === "custom") {
+    if (fromDate && !moment(fromDate, "YYYY-MM-DD", true).isValid()) {
+      throw new ApiError({
+        status: 400,
+        message: "Invalid fromDate format. Expected YYYY-MM-DD",
+      });
+    }
+    if (toDate && !moment(toDate, "YYYY-MM-DD", true).isValid()) {
+      throw new ApiError({
+        status: 400,
+        message: "Invalid toDate format. Expected YYYY-MM-DD",
+      });
+    }
+
+    const fromMom = fromDate
+      ? moment(fromDate, "YYYY-MM-DD").utcOffset("+05:30").startOf("day")
+      : moment().utcOffset("+05:30").subtract(29, "days").startOf("day");
+    const toMom = toDate
+      ? moment(toDate, "YYYY-MM-DD").utcOffset("+05:30").endOf("day")
+      : moment().utcOffset("+05:30").endOf("day");
+
+    if (fromMom.isAfter(toMom)) {
+      throw new ApiError({
+        status: 400,
+        message: "fromDate must be before or equal to toDate",
+      });
+    }
+
+    return {
+      currentStart: fromMom.toDate(),
+      currentEnd: toMom.toDate(),
+      filterName: "custom",
+    };
+  }
+
+  switch (filter) {
+    case "daily":
+      return {
+        currentStart: moment().utcOffset("+05:30").startOf("day").toDate(),
+        currentEnd: moment().utcOffset("+05:30").endOf("day").toDate(),
+        filterName: "daily",
+      };
+    case "weekly":
+      return {
+        currentStart: moment().utcOffset("+05:30").subtract(6, "days").startOf("day").toDate(),
+        currentEnd: moment().utcOffset("+05:30").endOf("day").toDate(),
+        filterName: "weekly",
+      };
+    case "yearly":
+      return {
+        currentStart: moment().utcOffset("+05:30").subtract(11, "months").startOf("month").toDate(),
+        currentEnd: moment().utcOffset("+05:30").endOf("day").toDate(),
+        filterName: "yearly",
+      };
+    case "monthly":
+    default:
+      return {
+        currentStart: moment().utcOffset("+05:30").subtract(29, "days").startOf("day").toDate(),
+        currentEnd: moment().utcOffset("+05:30").endOf("day").toDate(),
+        filterName: "monthly",
+      };
+  }
+}
+
+export interface PerformanceDateRange {
+  currentStart: Date;
+  currentEnd: Date;
+  lastStart: Date;
+  lastEnd: Date;
+  filterName: "daily" | "weekly" | "monthly" | "yearly" | "custom";
+}
+
+/**
+ * Resolves current and previous reporting periods in IST (+05:30)
+ * for the Operational Performance Dashboard.
+ */
+export function resolvePerformanceDateRange(
+  query: Pick<PerformanceDashboardQuery, "filter" | "fromDate" | "toDate">,
+): PerformanceDateRange {
+  const normalizedFilter =
+    query.filter === "today" ? "daily" : query.filter;
+
+  const { currentStart, currentEnd, filterName } = resolveRankingDateRange({
+    filter: normalizedFilter,
+    fromDate: query.fromDate,
+    toDate: query.toDate,
+  });
+
+  const durationMs = Math.max(
+    1000 * 60,
+    currentEnd.getTime() - currentStart.getTime() + 1,
+  );
+  const lastEnd = new Date(currentStart.getTime() - 1);
+  const lastStart = new Date(currentStart.getTime() - durationMs);
+
+  return {
+    currentStart,
+    currentEnd,
+    lastStart,
+    lastEnd,
+    filterName,
+  };
 }

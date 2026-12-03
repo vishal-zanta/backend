@@ -37,4 +37,20 @@ router.get(
   OperationalDashboardController.getCitizenInteraction,
 );
 
+// Get SLA Performance analytics (within SLA, beyond SLA, compliance rate + SLA compliance by service bar graph)
+router.get(
+  "/sla-performance",
+  authProtect,
+  checkPermission(["OPERATIONAL_DASHBOARD", "ADMIN_DASHBOARD", "CCE_DASHBOARD"]),
+  OperationalDashboardController.getSlaPerformance,
+);
+
+// Get Performance Dashboard analytics (SLA compliance, breach rate, resolution time, service/district charts, escalations, aging, officer ranking)
+router.get(
+  "/performance-dashboard",
+  authProtect,
+  checkPermission(["OPERATIONAL_DASHBOARD", "ADMIN_DASHBOARD", "CCE_DASHBOARD", "MIS_REPORT"]),
+  OperationalDashboardController.getPerformanceDashboard,
+);
+
 export default router;
