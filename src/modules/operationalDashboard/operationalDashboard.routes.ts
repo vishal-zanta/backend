@@ -49,7 +49,7 @@ router.get(
 router.get(
   "/performance-dashboard",
   authProtect,
-  checkPermission(["OPERATIONAL_DASHBOARD", "ADMIN_DASHBOARD", "CCE_DASHBOARD", "MIS_REPORT"]),
+  checkPermission("PERFORMANCE_DASHBOARD"),
   OperationalDashboardController.getPerformanceDashboard,
 );
 
