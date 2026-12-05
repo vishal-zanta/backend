@@ -29,6 +29,7 @@ router.post('/call/conference', AvayaController.conferenceCall);
 router.get('/call/details', AvayaController.getActiveCallDetails);
 router.get('/call/history', AvayaController.getCallHistory);
 router.get('/agent/status', AvayaController.getAgentStatus);
+router.post('/agent/ready', AvayaController.setAgentReady);
 router.get('/agent/:agentId/live-status', AvayaController.getAgentLiveStatus);
 router.get('/agents/live-status', AvayaController.getAllAgentsLiveStatus);
 router.get('/transfer-targets', AvayaController.getTransferTargets);

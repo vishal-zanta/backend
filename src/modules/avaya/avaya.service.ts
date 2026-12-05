@@ -103,9 +103,25 @@ export class AvayaService {
     return response.data;
   }
 
-  // 5. Change Agent State
-  static async setAgentState(agentId: string, isAvailable: boolean) {
-    const response = await axios.post(`${AVAYA_BASE_URL}/agent/state`, { agentId, isAvailable });
+  // 5. Change Agent State (supports optional Avaya AUX reasonCode & breakReason)
+  static async setAgentState(agentId: string, isAvailable: boolean, reasonCode?: number, breakReason?: string) {
+    const response = await axios.post(`${AVAYA_BASE_URL}/agent/state`, {
+      agentId,
+      isAvailable,
+      ...(reasonCode !== undefined ? { reasonCode } : {}),
+      ...(breakReason !== undefined ? { breakReason } : {}),
+    });
+    return response.data;
+  }
+
+  // 5b. Start/Stop Break with Avaya AUX Reason Code (1-6)
+  static async setAgentBreak(agentId: string, onBreak: boolean, reasonCode?: number, breakReason?: string) {
+    const response = await axios.post(`${AVAYA_BASE_URL}/agent/break`, {
+      agentId,
+      onBreak,
+      ...(reasonCode !== undefined ? { reasonCode } : {}),
+      ...(breakReason !== undefined ? { breakReason } : {}),
+    });
     return response.data;
   }
 

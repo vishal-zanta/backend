@@ -15,6 +15,8 @@ import mongoose from 'mongoose';
 import clog from '../../utils/customLog.js';
 import { ActivityService } from '../activity/activity.service.js';
 import { AgentStatusService } from './agentStatus.service.js';
+import { Break } from '../breaks/break.model.js';
+import { resolveBreakReason } from '../breaks/break.constants.js';
 
 export class AvayaController {
 
@@ -243,11 +245,43 @@ export class AvayaController {
 
     // 6. READY / AGENT_READY / READY_FREE — Cooldown finished on Avaya PBX (or agent pressed Ready)
     if (normalizedEvent === 'READY' || normalizedEvent === 'AGENT_READY' || normalizedEvent === 'READY_FREE') {
-      await AgentStatusService.updateAgentState(agentId, extStr, 'READY_FREE', 'AVAYA_READY');
-      const payload = { event: 'READY_FREE', extension: extStr, agentId, agentStatus: 'READY_FREE', timestamp: eventTime };
+      await AgentStatusService.updateAgentState(agentId, extStr, 'READY_FREE', 'AVAYA_READY', '', '', 0, 0, '');
+      const payload = { event: 'READY_FREE', extension: extStr, agentId, agentStatus: 'READY_FREE', isBreak: false, reasonCode: 0, breakReason: '', timestamp: eventTime };
       emitEvent('call:ready', payload);
       emitEvent('agent:ready', payload);
       return { success: true, message: 'Agent automatically transitioned to READY_FREE from Avaya PBX', data: payload };
+    }
+
+    // 7. NOT_READY / BREAK — Agent went on Break / AUX on Avaya PBX
+    if (normalizedEvent === 'NOT_READY' || normalizedEvent === 'BREAK') {
+      const liveStatus = await AgentStatusService.getAgentStatus(agentId);
+      const resolved = resolveBreakReason(
+        body?.reasonCode ?? liveStatus?.reasonCode,
+        body?.breakReason ?? body?.reason ?? liveStatus?.breakReason
+      );
+      await AgentStatusService.updateAgentState(
+        agentId,
+        extStr,
+        'NOT_READY',
+        resolved.breakReason || 'NOT_READY',
+        '',
+        '',
+        0,
+        resolved.reasonCode,
+        resolved.breakReason
+      );
+      const payload = {
+        event: 'NOT_READY',
+        extension: extStr,
+        agentId,
+        agentStatus: 'ON_BREAK',
+        isBreak: true,
+        reasonCode: resolved.reasonCode,
+        breakReason: resolved.breakReason,
+        timestamp: eventTime
+      };
+      emitEvent('agent:break', payload);
+      return { success: true, message: 'Agent transitioned to NOT_READY/BREAK', data: payload };
     }
 
     // Generic fallback: emit event so frontend is always notified of custom PBX events
@@ -876,11 +910,24 @@ export class AvayaController {
     }).sort({ createdAt: -1 }).lean();
 
     const avayaState = String(avayaStatus?.state || avayaStatus?.data?.state || '').toUpperCase().trim();
+    const isOnBreak = Boolean(user.isBreak || avayaStatus?.isBreak || avayaState === 'NOT_READY' || avayaState === 'BREAK');
+
+    const activeBreak = isOnBreak
+      ? await Break.findOne({ user: user.id || user._id, endTime: { $exists: false } }).sort({ startTime: -1 }).lean()
+      : null;
+
+    const resolvedBreak = isOnBreak
+      ? resolveBreakReason(
+          avayaStatus?.reasonCode || activeBreak?.reasonCode,
+          avayaStatus?.breakReason || activeBreak?.breakReason
+        )
+      : { reasonCode: 0, breakReason: '' };
+
     let unifiedStatus = 'OFFLINE';
 
     if (!avayaStatus?.isLoggedIn || avayaState === 'LOGGED_OUT' || avayaState === 'OFFLINE' || avayaState === 'UNKNOWN') {
       unifiedStatus = 'OFFLINE';
-    } else if (user.isBreak || avayaState === 'NOT_READY' || avayaState === 'BREAK') {
+    } else if (isOnBreak) {
       unifiedStatus = 'ON_BREAK';
     } else if (activeCall?.status === 'Ringing' || avayaState === 'RINGING') {
       unifiedStatus = 'RINGING';
@@ -896,8 +943,91 @@ export class AvayaController {
 
     return new ApiResponse({
       res, status: 200,
-      data: { agentId, extension, isBreak: !!user.isBreak, unifiedStatus, avayaStatus, activeCall, reconnected },
+      data: {
+        agentId,
+        extension,
+        isBreak: isOnBreak,
+        reasonCode: isOnBreak ? resolvedBreak.reasonCode : 0,
+        breakReason: isOnBreak ? resolvedBreak.breakReason : '',
+        breakInfo: {
+          isBreak: isOnBreak,
+          reasonCode: isOnBreak ? resolvedBreak.reasonCode : 0,
+          breakReason: isOnBreak ? resolvedBreak.breakReason : '',
+          startTime: activeBreak?.startTime || null
+        },
+        unifiedStatus,
+        avayaStatus,
+        activeCall,
+        reconnected
+      },
       message: reconnected ? 'Agent was disconnected, auto-reconnected to Avaya' : 'Agent status fetched successfully'
+    });
+  });
+
+  /**
+   * Manually set current agent to READY state on Avaya PBX (exits cooldown / break immediately)
+   * POST /api/v1/telephony/agent/ready
+   */
+  static setAgentReady = asyncHandler(async (req: Request, res: Response) => {
+    const user = req.user as any;
+    const userId = user?.id || user?._id;
+    const agentId = user?.cceConfig?.agentId;
+    const extension = user?.cceConfig?.extension || '';
+
+    if (!agentId) {
+      throw new ApiError({ status: 400, message: 'CCE agentId is not configured for this user' });
+    }
+
+    const avayaData = await AvayaService.setAgentBreak(agentId, false);
+
+    // Close any active break record and clear user.isBreak flag so DB stays in sync with Avaya READY
+    if (userId) {
+      await Break.updateMany(
+        { user: userId, endTime: { $exists: false } },
+        { $set: { endTime: new Date() } }
+      );
+      await User.findByIdAndUpdate(userId, { $set: { isBreak: false } });
+    }
+
+    await AgentStatusService.updateAgentState(
+      agentId,
+      String(extension).trim(),
+      'READY_FREE',
+      'MANUAL_READY',
+      '',
+      '',
+      0,
+      0,
+      ''
+    );
+
+    const payload = {
+      event: 'READY_FREE',
+      extension: String(extension).trim(),
+      agentId,
+      agentStatus: 'READY_FREE',
+      isBreak: false,
+      reasonCode: 0,
+      breakReason: '',
+      timestamp: new Date().toISOString()
+    };
+    AvayaController.emitSocketEvent('call:ready', payload, userId?.toString(), String(extension).trim());
+    AvayaController.emitSocketEvent('agent:ready', payload, userId?.toString(), String(extension).trim());
+
+    return new ApiResponse({
+      res,
+      status: 200,
+      data: {
+        agentId,
+        extension,
+        state: 'READY_FREE',
+        unifiedStatus: 'AVAILABLE',
+        isBreak: false,
+        reasonCode: 0,
+        breakReason: '',
+        avaya: avayaData
+      },
+      message: 'Agent manually set to READY state successfully'
     });
   });
 

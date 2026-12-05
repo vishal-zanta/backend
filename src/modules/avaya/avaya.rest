@@ -161,3 +161,60 @@ Authorization: Bearer <TOKEN>
 ### 19. Call History
 GET http://localhost:5000/api/v1/telephony/call/history
 Authorization: Bearer <TOKEN>
+
+### ----------------------------------------------------
+### BREAKS & LIVE STATUS
+### ----------------------------------------------------
+
+### 20. Get Break Reason Codes (1-6)
+GET http://localhost:5000/api/v1/breaks/reasons
+Authorization: Bearer <TOKEN>
+
+### 21. Start Break (Reason Code 1-6: 1=Follow up, 2=Washroom, 3=Lunch Break, 4=TL Briefing, 5=KT Training, 6=Tea Break)
+POST http://localhost:5000/api/v1/breaks/start
+Authorization: Bearer <TOKEN>
+Content-Type: application/json
+
+{
+  "reasonCode": 3
+}
+
+### 21b. Start Break by breakReason only (Auto-resolves to reasonCode 1-6)
+POST http://localhost:5000/api/v1/breaks/start
+Authorization: Bearer <TOKEN>
+Content-Type: application/json
+
+{
+  "breakReason": "Tea Break"
+}
+
+### 22. Stop Break (Returns Agent to Ready)
+POST http://localhost:5000/api/v1/breaks/stop
+Authorization: Bearer <TOKEN>
+Content-Type: application/json
+
+{}
+
+### 23. Toggle Break (Backward-compatible; supports optional reasonCode when starting)
+POST http://localhost:5000/api/v1/breaks/toggle
+Authorization: Bearer <TOKEN>
+Content-Type: application/json
+
+{
+  "reasonCode": 6
+}
+
+### 24. Get Current Break Status (Includes reasonCode & breakReason)
+GET http://localhost:5000/api/v1/breaks/status
+Authorization: Bearer <TOKEN>
+
+### 25. Get Live Agent Status from Redis (Includes isBreak, reasonCode, breakReason)
+GET http://localhost:5000/api/v1/telephony/agent/66002/live-status
+Authorization: Bearer <TOKEN>
+
+### 26. Manually Set Agent to READY (Exits Cooldown / Break Immediately)
+POST http://localhost:5000/api/v1/telephony/agent/ready
+Authorization: Bearer <TOKEN>
+Content-Type: application/json
+
+{}

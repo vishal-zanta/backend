@@ -6,6 +6,9 @@ export interface AgentStatusData {
   isLoggedIn?: boolean;
   state: "OFFLINE" | "LOGGED_IN" | "READY" | "RINGING" | "ON_CALL" | "HELD" | "BREAK" | "NOT_READY" | "COOLDOWN";
   reason?: string;
+  isBreak?: boolean;
+  reasonCode?: number;
+  breakReason?: string;
   since: string;
   stateStartTime: number;
   timeInCurrentStateSeconds: number;
@@ -159,6 +162,9 @@ export class AgentStatusService {
       isLoggedIn,
       state: stName,
       reason: data?.reason || "",
+      isBreak: stName === ("NOT_READY" as any) || stName === ("BREAK" as any),
+      reasonCode: data?.reasonCode ? parseInt(data.reasonCode, 10) : 0,
+      breakReason: data?.breakReason || "",
       since: data?.since || new Date().toISOString(),
       stateStartTime,
       timeInCurrentStateSeconds,
@@ -258,7 +264,9 @@ export class AgentStatusService {
     reason = "",
     callerId = "",
     calledId = "",
-    lastCallDuration = 0
+    lastCallDuration = 0,
+    reasonCode?: number,
+    breakReason?: string
   ) {
     const trimmedId = String(agentId || "").trim();
     if (!trimmedId) return;
@@ -300,11 +308,32 @@ export class AgentStatusService {
       }
     }
 
+    const upperState = state.toUpperCase();
+    const isBreakState = upperState === "NOT_READY" || upperState === "BREAK";
+    let existingReasonCode = "0";
+    let existingBreakReason = "";
+    if (isBreakState) {
+      if (existingMem?.reasonCode) existingReasonCode = String(existingMem.reasonCode);
+      if (existingMem?.breakReason) existingBreakReason = String(existingMem.breakReason);
+      if ((!existingBreakReason || existingReasonCode === "0") && redis && isRedisAvailable()) {
+        try {
+          const stored = await redis.hGetAll(`${AGENT_PREFIX}${trimmedId}`);
+          if (stored?.reasonCode) existingReasonCode = stored.reasonCode;
+          if (stored?.breakReason) existingBreakReason = stored.breakReason;
+        } catch (e) {}
+      }
+    }
+
+    const finalReasonCode = reasonCode !== undefined ? String(Math.max(0, reasonCode)) : (isBreakState ? existingReasonCode : "0");
+    const finalBreakReason = breakReason !== undefined ? breakReason : (isBreakState ? existingBreakReason : "");
+
     const fields: Record<string, string> = {
       agentId: trimmedId,
       extension: extension || "",
-      state: state.toUpperCase(),
-      reason: reason || "",
+      state: upperState,
+      reason: reason || (isBreakState && finalBreakReason ? finalBreakReason : ""),
+      reasonCode: finalReasonCode,
+      breakReason: finalBreakReason,
       since: sinceVal,
       stateStartTime: stateStartTimeVal,
       callerId: callerId || "",
