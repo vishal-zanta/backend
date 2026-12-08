@@ -760,6 +760,107 @@ export class GrievanceController {
   };
 
   /**
+   * Compare lightweight internal/external grievance refs by createdAt (and _id/type for tie-breaking).
+   */
+  private static compareMergedGrievanceKeys(
+    a: { _id: any; createdAt?: Date; grievanceType: "INTERNAL" | "EXTERNAL" },
+    b: { _id: any; createdAt?: Date; grievanceType: "INTERNAL" | "EXTERNAL" },
+    direction: 1 | -1,
+  ): number {
+    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    if (timeA !== timeB) {
+      return (timeA - timeB) * direction;
+    }
+    const idA = a._id.toString();
+    const idB = b._id.toString();
+    if (idA !== idB) {
+      return (idA < idB ? -1 : 1) * direction;
+    }
+    if (a.grievanceType !== b.grievanceType) {
+      return (a.grievanceType < b.grievanceType ? -1 : 1) * direction;
+    }
+    return 0;
+  }
+
+  /**
+   * Two-pointer merge of two already-sorted key lists up to maxItems.
+   */
+  private static mergeGrievanceKeyRefs(
+    internalKeys: Array<{ _id: any; createdAt?: Date }>,
+    externalKeys: Array<{ _id: any; createdAt?: Date }>,
+    direction: 1 | -1,
+    maxItems: number,
+  ): Array<{ _id: any; createdAt?: Date; grievanceType: "INTERNAL" | "EXTERNAL" }> {
+    const merged: Array<{ _id: any; createdAt?: Date; grievanceType: "INTERNAL" | "EXTERNAL" }> = [];
+    let i = 0;
+    let j = 0;
+
+    while (merged.length < maxItems && (i < internalKeys.length || j < externalKeys.length)) {
+      if (i >= internalKeys.length) {
+        merged.push({ ...externalKeys[j++], grievanceType: "EXTERNAL" });
+      } else if (j >= externalKeys.length) {
+        merged.push({ ...internalKeys[i++], grievanceType: "INTERNAL" });
+      } else {
+        const a = { ...internalKeys[i], grievanceType: "INTERNAL" as const };
+        const b = { ...externalKeys[j], grievanceType: "EXTERNAL" as const };
+        if (GrievanceController.compareMergedGrievanceKeys(a, b, direction) <= 0) {
+          merged.push(a);
+          i++;
+        } else {
+          merged.push(b);
+          j++;
+        }
+      }
+    }
+
+    return merged;
+  }
+
+  /**
+   * Fetch populated internal grievances for list endpoints.
+   */
+  private static fetchPopulatedInternalGrievances(
+    filter: any,
+    sort: any,
+    skip: number,
+    limit: number,
+  ) {
+    return Grievance.find(filter)
+      .select(
+        "grievanceId classification location citizenInfo impact status assignedPriority createdAt assignedAt assignedOfficer resolvedAt",
+      )
+      .populate("classification.department")
+      .populate("classification.service")
+      .populate("classification.nature")
+      .populate("impact.affectedBeneficiary")
+      .populate({
+        path: "classification.service",
+        select: "title titleHindi sla department",
+        populate: { path: "department" },
+      })
+      .populate("location.district", "name_en name_local")
+      .populate("location.block", "name_en name_local")
+      .populate("location.panchayat", "name_en name_local")
+      .populate("location.village", "name_en name_local")
+      .populate("location.thana", "name_en name_local type")
+      .populate("location.urbanPanchayat", "name_en name_local")
+      .populate("location.ward", "name_en name_local")
+      .populate({
+        path: "assignedOfficer",
+        select: "name roles",
+        populate: {
+          path: "roles",
+          select: "_id level designationEnglish",
+        },
+      })
+      .sort(sort)
+      .skip(skip)
+      .limit(limit)
+      .lean();
+  }
+
+  /**
    * Helper to attach SLA hours to an array of grievances
    */
   private static async attachSlaToGrievancesList(
@@ -2535,7 +2636,7 @@ export class GrievanceController {
 
   /**
    * Get all grievances (for agents/admins) with search across ID, mobile, and service name.
-   * Returns internal grievances first, followed by external grievances sequentially.
+   * Merge-sorts internal and external grievances by createdAt across pagination.
    * Search is applied independently to each collection.
    */
   static getAllGrievances = asyncHandler(
@@ -2711,78 +2812,143 @@ export class GrievanceController {
       const totalCount = totalInternal + totalExternal;
       const pagination = buildPagination({ page, limit, totalCount });
 
-      // Fetch: internal first, then external
-      let internalDocs: any[] = [];
-      let externalDocs: any[] = [];
+      // Fetch and merge-sort both collections by createdAt across pagination
       const offset = pagination.offset;
       const pageLimit = pagination.limit;
+      const sortDirection: 1 | -1 = sortObj.createdAt === 1 ? 1 : -1;
+      let modifiedGrievances: any[] = [];
 
-      if (offset < totalInternal) {
-        const internalLimit = Math.min(pageLimit, totalInternal - offset);
-        internalDocs = await Grievance.find(query)
-          .select(
-            "grievanceId classification location citizenInfo impact status assignedPriority createdAt assignedAt assignedOfficer resolvedAt",
-          )
-          .populate("classification.department")
-          .populate("classification.service")
-          .populate("classification.nature")
-          .populate("impact.affectedBeneficiary")
-          .populate({
-            path: "classification.service",
-            select: "title titleHindi sla department",
-            populate: { path: "department" },
-          })
-          .populate("location.district", "name_en name_local")
-          .populate("location.block", "name_en name_local")
-          .populate("location.panchayat", "name_en name_local")
-          .populate("location.village", "name_en name_local")
-          .populate("location.thana", "name_en name_local type")
-          .populate("location.urbanPanchayat", "name_en name_local")
-          .populate("location.ward", "name_en name_local")
-          .populate({
-            path: "assignedOfficer",
-            select: "name roles",
-            populate: {
-              path: "roles",
-              select: "_id level designationEnglish",
-            },
-          })
+      if (totalCount === 0) {
+        modifiedGrievances = [];
+      } else if (!shouldFetchExternal || totalExternal === 0) {
+        const internalDocs = await GrievanceController.fetchPopulatedInternalGrievances(
+          query,
+          sortObj,
+          offset,
+          pageLimit,
+        );
+        const formattedInternal = internalDocs.map((g: any) => ({
+          ...g,
+          grievanceType: "INTERNAL",
+        }));
+        modifiedGrievances =
+          formattedInternal.length > 0
+            ? await GrievanceController.attachSlaToGrievancesList(formattedInternal)
+            : [];
+      } else if (!shouldFetchInternal || totalInternal === 0) {
+        const externalDocs = await ExternalGrievance.find(extQuery)
           .sort(sortObj)
           .skip(offset)
-          .limit(internalLimit)
-          .lean();
-
-        const remainingSlots = pageLimit - internalDocs.length;
-        if (shouldFetchExternal && remainingSlots > 0 && totalExternal > 0) {
-          externalDocs = await ExternalGrievance.find(extQuery)
-            .sort(sortObj)
-            .skip(0)
-            .limit(remainingSlots)
-            .lean();
-        }
-      } else if (shouldFetchExternal) {
-        // Internal exhausted; paginate through external
-        const externalOffset = offset - totalInternal;
-        externalDocs = await ExternalGrievance.find(extQuery)
-          .sort(sortObj)
-          .skip(externalOffset)
           .limit(pageLimit)
           .lean();
+        modifiedGrievances = externalDocs.map((ext: any) => ({
+          ...ext,
+          grievanceType: "EXTERNAL",
+        }));
+      } else {
+        const end = Math.min(offset + pageLimit, totalCount);
+        const fromBack = totalCount - offset;
+        let pageRefs: Array<{ _id: any; createdAt?: Date; grievanceType: "INTERNAL" | "EXTERNAL" }> = [];
+
+        if (end <= fromBack) {
+          const keySort: any = { createdAt: sortDirection, _id: sortDirection };
+          const [internalKeys, externalKeys] = await Promise.all([
+            Grievance.find(query)
+              .select("_id createdAt")
+              .sort(keySort)
+              .limit(Math.min(end, totalInternal))
+              .lean(),
+            ExternalGrievance.find(extQuery)
+              .select("_id createdAt")
+              .sort(keySort)
+              .limit(Math.min(end, totalExternal))
+              .lean(),
+          ]);
+          const merged = GrievanceController.mergeGrievanceKeyRefs(
+            internalKeys,
+            externalKeys,
+            sortDirection,
+            end,
+          );
+          pageRefs = merged.slice(offset, end);
+        } else {
+          // Scan from the tail when closer to the end to bound key reads to <= totalCount / 2
+          const reverseDirection: 1 | -1 = sortDirection === 1 ? -1 : 1;
+          const reverseKeySort: any = { createdAt: reverseDirection, _id: reverseDirection };
+          const [internalKeys, externalKeys] = await Promise.all([
+            Grievance.find(query)
+              .select("_id createdAt")
+              .sort(reverseKeySort)
+              .limit(Math.min(fromBack, totalInternal))
+              .lean(),
+            ExternalGrievance.find(extQuery)
+              .select("_id createdAt")
+              .sort(reverseKeySort)
+              .limit(Math.min(fromBack, totalExternal))
+              .lean(),
+          ]);
+          const mergedReverse = GrievanceController.mergeGrievanceKeyRefs(
+            internalKeys,
+            externalKeys,
+            reverseDirection,
+            fromBack,
+          );
+          const countOnPage = end - offset;
+          const reverseEnd = Math.min(mergedReverse.length, fromBack);
+          const reverseStart = Math.max(0, reverseEnd - countOnPage);
+          pageRefs = mergedReverse.slice(reverseStart, reverseEnd).reverse();
+        }
+
+        const internalIds = pageRefs
+          .filter((r) => r.grievanceType === "INTERNAL")
+          .map((r) => r._id);
+        const externalIds = pageRefs
+          .filter((r) => r.grievanceType === "EXTERNAL")
+          .map((r) => r._id);
+
+        const [rawInternalDocs, rawExternalDocs] = await Promise.all([
+          internalIds.length > 0
+            ? GrievanceController.fetchPopulatedInternalGrievances(
+                { _id: { $in: internalIds } },
+                sortObj,
+                0,
+                internalIds.length,
+              )
+            : Promise.resolve([]),
+          externalIds.length > 0
+            ? ExternalGrievance.find({ _id: { $in: externalIds } })
+                .sort(sortObj)
+                .lean()
+            : Promise.resolve([]),
+        ]);
+
+        const formattedInternal = rawInternalDocs.map((g: any) => ({
+          ...g,
+          grievanceType: "INTERNAL",
+        }));
+        const withSla =
+          formattedInternal.length > 0
+            ? await GrievanceController.attachSlaToGrievancesList(formattedInternal)
+            : [];
+
+        const internalMap = new Map<string, any>(
+          withSla.map((doc: any) => [doc._id.toString(), doc]),
+        );
+        const externalMap = new Map<string, any>(
+          rawExternalDocs.map((ext: any) => [
+            ext._id.toString(),
+            { ...ext, grievanceType: "EXTERNAL" },
+          ]),
+        );
+
+        modifiedGrievances = pageRefs
+          .map((ref) =>
+            ref.grievanceType === "INTERNAL"
+              ? internalMap.get(ref._id.toString())
+              : externalMap.get(ref._id.toString()),
+          )
+          .filter(Boolean);
       }
-
-      const formattedInternal = internalDocs.map((g: any) => ({
-        ...g,
-        grievanceType: "INTERNAL",
-      }));
-      const withSla =
-        await GrievanceController.attachSlaToGrievancesList(formattedInternal);
-
-      const formattedExternal = externalDocs.map((ext: any) => ({
-        ...ext,
-        grievanceType: "EXTERNAL",
-      }));
-
-      const modifiedGrievances = [...withSla, ...formattedExternal];
 
       return new ApiResponse({
         res,
