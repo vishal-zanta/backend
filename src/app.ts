@@ -23,6 +23,7 @@ import { initAuditWorker } from "./modules/audit/audit.worker.js";
 import { initSmsWorkers } from "./modules/sms/sms.worker.js";
 import { initTelephonyWorker } from "./modules/avaya/telephony.worker.js";
 import { startTelephonyIngestion } from "./modules/avaya/telephony.ingest.js";
+import { initPomWorker } from "./modules/pom/pom.worker.js";
 
 // Cronjobs
 import { initCronJobs } from "./cronjobs/escalation.cron.js";
@@ -60,6 +61,9 @@ initSmsWorkers();
 // Initialize BullMQ Telephony Worker & Redis Queue Ingest
 initTelephonyWorker();
 startTelephonyIngestion();
+
+// Initialize BullMQ POM Webhook Worker
+initPomWorker();
 
 // Initialize Cron Jobs
 initCronJobs();

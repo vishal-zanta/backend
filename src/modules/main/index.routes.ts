@@ -34,6 +34,7 @@ import avayaRoutes from "../avaya/avaya.routes.js";
 import callRoutes from "../call/call.routes.js";
 import checkRoutes from "../checks/check.routes.js";
 import operationalDashboardRoutes from "../operationalDashboard/operationalDashboard.routes.js";
+import pomRoutes from "../pom/pom.routes.js";
 const router = Router();
 
 router.use("/", healthRoutes);
@@ -71,5 +72,6 @@ router.use("/translate", translateRoutes);
 router.use("/telephony", avayaRoutes);
 router.use("/calls", callRoutes);
 router.use("/operational-dashboard", operationalDashboardRoutes);
+router.use("/pom", pomRoutes);
 
 export default router;

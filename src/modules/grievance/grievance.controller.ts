@@ -8,6 +8,7 @@ import { ApiError } from "../../middlewares/errorHandler.js";
 import { buildPagination } from "../../utils/helpers.js";
 import { validateRequestFields } from "../../utils/helpers.js";
 import { NotificationService } from "../notifications/notification.service.js";
+import { PomService } from "../pom/pom.service.js";
 import exifr from "exifr";
 
 import { GrievanceService } from "./grievance.service.js";
@@ -3904,6 +3905,15 @@ export class GrievanceController {
         throw new ApiError({ status: 404, message: "Grievance not found." });
       }
 
+      if (
+        updateData.status === "RESOLVED" &&
+        oldGrievance.status !== "RESOLVED"
+      ) {
+        PomService.saveContactToList(grievance).catch((e) =>
+          console.error("[POM] Contact upload error:", e),
+        );
+      }
+
       const newPhotosCount = grievance.geotaggedImages?.length || 0;
       if (newPhotosCount > oldPhotosCount && req.user) {
         const addedPhotos = newPhotosCount - oldPhotosCount;
@@ -4154,6 +4164,12 @@ export class GrievanceController {
 
       if (!grievance) {
         throw new ApiError({ status: 404, message: "Grievance not found." });
+      }
+
+      if (status === "RESOLVED" && oldGrievance.status !== "RESOLVED") {
+        PomService.saveContactToList(grievance).catch((e) =>
+          console.error("[POM] Contact upload error:", e),
+        );
       }
 
       if (req.user) {
