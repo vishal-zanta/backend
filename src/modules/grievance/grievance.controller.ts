@@ -27,6 +27,7 @@ import {
   submitFeedbackSchema,
   reopenGrievanceSchema,
   cceDashboardAnalyticsQuerySchema,
+  approveAndAutoAssignSchema,
 } from "./grievance.validation.js";
 import { User } from "../users/user.model.js";
 import { FieldVisit } from "../fieldVisit/fieldVisit.model.js";
@@ -4673,6 +4674,43 @@ export class GrievanceController {
         status: 200,
         data: combinedGrievances,
         message: "Grievances fetched successfully by mobile number",
+      });
+    },
+  );
+
+  /**
+   * CCE: Approve a PENDING citizen grievance and auto-assign to an eligible officer
+   */
+  static approveAndAutoAssignGrievance = asyncHandler(
+    async (req: Request, res: Response) => {
+      const id = req.params.id as string;
+      if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ApiError({
+          status: 400,
+          message: "Invalid grievance id",
+        });
+      }
+
+      const { remarks } = approveAndAutoAssignSchema.parse(req.body ?? {});
+      const actorUserId = (req as any).user?.id || (req as any).user?._id;
+
+      const { grievance, autoAssigned } =
+        await GrievanceService.approveAndAutoAssignGrievance(
+          id,
+          actorUserId,
+          remarks,
+        );
+
+      return new ApiResponse({
+        res,
+        status: 200,
+        data: {
+          grievance,
+          autoAssigned,
+        },
+        message: autoAssigned
+          ? "Grievance approved and auto-assigned successfully."
+          : "Grievance approved and marked as OPEN; no eligible officer found for auto-assignment.",
       });
     },
   );

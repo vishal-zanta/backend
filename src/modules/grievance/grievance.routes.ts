@@ -45,6 +45,9 @@ router.get("/cce/dashboard-analytics", authProtect, checkPermission("CCE_DASHBOA
 // CCE: Get complaints history by mobile number
 router.get("/cce/complaints-by-mobile", authProtect, GrievanceController.getGrievancesByMobileForCCE);
 
+// CCE: Approve a pending citizen grievance and auto-assign to an eligible officer
+router.patch("/cce/:id/approve", authProtect, checkPermission("ASSIGN_GRIEVANCE"), GrievanceController.approveAndAutoAssignGrievance);
+
 // Get admin dashboard analytics
 router.get("/admin/dashboard-analytics", authProtect,checkPermission("ADMIN_DASHBOARD"), GrievanceController.getAdminDashboardAnalytics);
 

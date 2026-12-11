@@ -2,6 +2,7 @@ import mongoose, { Schema, Document } from 'mongoose';
 
 export interface ICall extends Document {
   callId: string;
+  ucid?: string;
   agent: mongoose.Types.ObjectId;
   duration: string;
   durationSeconds?: number;
@@ -28,6 +29,10 @@ const callSchema = new Schema<ICall>({
     type: String,
     required: true,
     unique: true
+  },
+  ucid: {
+    type: String,
+    index: true
   },
   agent: {
     type: mongoose.Schema.Types.ObjectId,

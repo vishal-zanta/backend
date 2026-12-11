@@ -18,6 +18,33 @@ import { AgentStatusService } from './agentStatus.service.js';
 import { Break } from '../breaks/break.model.js';
 import { resolveBreakReason } from '../breaks/break.constants.js';
 
+const WFO_RECORDING_BASE_URL =
+  process.env.WFO_RECORDING_BASE_URL ||
+  'http://192.168.100.52/wfo/Ultra/DynaAsp/vCRMQuery.aspx';
+
+const istFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+
+function formatIstTimestamp(date: Date): string {
+  const parts = istFormatter.formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')}:${get('second')}`;
+}
+
+function buildWfoRecordingUrl(startTime: Date, endTime: Date, ucid: string): string {
+  const sTime = formatIstTimestamp(new Date(startTime.getTime() - 30_000));
+  const eTime = formatIstTimestamp(new Date(endTime.getTime() + 30_000));
+  return `${WFO_RECORDING_BASE_URL}?sTime=${encodeURIComponent(sTime)}&eTime=${encodeURIComponent(eTime)}&switchcallid=${encodeURIComponent(ucid)}&world=etm`;
+}
+
 export class AvayaController {
 
   /**
@@ -65,8 +92,9 @@ export class AvayaController {
    * Updates database, sends socket notifications, and syncs live Redis agent state table.
    */
   public static async processTelephonyEvent(body: any): Promise<any> {
-    const { event, extension, callerId, calledId, durationSeconds, timestamp } = body || {};
+    const { event, extension, callerId, calledId, durationSeconds, timestamp, ucid } = body || {};
     const eventTime = timestamp || new Date().toISOString();
+    const cleanUcid = ucid ? String(ucid).trim() : '';
 
     if (!event || !extension) {
       return { success: false, message: 'event and extension are required' };
@@ -124,6 +152,7 @@ export class AvayaController {
       const callId = `CALL-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
       const callDoc = await Call.create({
         callId,
+        ...(cleanUcid ? { ucid: cleanUcid } : {}),
         agent: agent?._id,
         callType: callerId === extStr ? 'Outbound' : 'Inbound',
         citizenMobile: cleanCaller || callerId,
@@ -136,7 +165,7 @@ export class AvayaController {
       });
 
       const payload = {
-        event: 'RINGING', callId: callDoc.callId, extension: extStr, callerId, calledId, timestamp: eventTime,
+        event: 'RINGING', callId: callDoc.callId, ucid: callDoc.ucid || cleanUcid || undefined, extension: extStr, callerId, calledId, timestamp: eventTime,
         screenPop: { callerMobile: cleanCaller || callerId, isRegisteredCitizen: !!citizen, citizen, recentGrievances }
       };
       emitEvent('call:ringing', payload);
@@ -173,10 +202,13 @@ export class AvayaController {
       if (callDoc) {
         callDoc.status = 'In Call';
         callDoc.disposition = 'Call answered';
+        if (cleanUcid && !callDoc.ucid) {
+          callDoc.ucid = cleanUcid;
+        }
         await callDoc.save();
       }
 
-      const payload = { event: 'ANSWERED', callId: callDoc?.callId, extension: extStr, callerId, calledId, timestamp: eventTime, agentStatus: 'In Call' };
+      const payload = { event: 'ANSWERED', callId: callDoc?.callId, ucid: callDoc?.ucid || cleanUcid || undefined, extension: extStr, callerId, calledId, timestamp: eventTime, agentStatus: 'In Call' };
       emitEvent('call:answered', payload);
       return { success: true, message: `${normalizedEvent} event processed as ANSWERED`, data: payload };
     }
@@ -219,10 +251,20 @@ export class AvayaController {
         callDoc.disposition = 'Call ended';
         callDoc.duration = duration;
         callDoc.recordingDuration = duration;
+        if (cleanUcid && !callDoc.ucid) {
+          callDoc.ucid = cleanUcid;
+        }
+        const effectiveUcid = callDoc.ucid || cleanUcid;
+        if (effectiveUcid) {
+          const parsedEnd = timestamp ? new Date(timestamp) : new Date();
+          const endTime = Number.isNaN(parsedEnd.getTime()) ? new Date() : parsedEnd;
+          const startTime = callDoc.createdAt ? new Date(callDoc.createdAt) : new Date(endTime.getTime() - durSec * 1000);
+          callDoc.recordingUrl = buildWfoRecordingUrl(startTime, endTime, effectiveUcid);
+        }
         await callDoc.save();
       }
 
-      const payload = { event: 'DROPPED', callId: callDoc?.callId, extension: extStr, callerId, calledId, durationSeconds: durSec, timestamp: eventTime, agentStatus: 'COOLDOWN' };
+      const payload = { event: 'DROPPED', callId: callDoc?.callId, ucid: callDoc?.ucid || cleanUcid || undefined, extension: extStr, callerId, calledId, durationSeconds: durSec, timestamp: eventTime, agentStatus: 'COOLDOWN' };
       emitEvent('call:dropped', payload);
       return { success: true, message: `${normalizedEvent} event processed as DROPPED`, data: payload };
     }
@@ -332,12 +374,15 @@ export class AvayaController {
     if (!clientNumber) throw new ApiError({ status: 400, message: 'clientNumber is required' });
 
     const data = await AvayaService.makeCall(extension, clientNumber);
+    const avayaUcid = (data && typeof data === 'object' && data.ucid) ? String(data.ucid).trim() : '';
 
     const complaintObjectId = (grievanceId && mongoose.isValidObjectId(grievanceId)) ? grievanceId : undefined;
 
     const callId = `CALL-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
     const callDoc = await Call.create({
-      callId, agent: user.id || user._id, callType: 'Outbound',
+      callId,
+      ...(avayaUcid ? { ucid: avayaUcid } : {}),
+      agent: user.id || user._id, callType: 'Outbound',
       citizenMobile: clientNumber, complaintIdString: grievanceId, complaintId: complaintObjectId,
       status: 'Initiated', disposition: 'Call placed', duration: '0s', recordingDuration: '0s'
     });
@@ -354,6 +399,7 @@ export class AvayaController {
     const payload = {
       event: 'INITIATED',
       callId: callDoc.callId,
+      ucid: callDoc.ucid,
       extension: String(extension).trim(),
       callerId: String(extension).trim(),
       calledId: clientNumber,
@@ -492,6 +538,7 @@ export class AvayaController {
     if (!extension) throw new ApiError({ status: 400, message: 'CCE extension is not configured for this user' });
 
     const data = await AvayaService.dropCall(extension);
+    const avayaUcid = (data && typeof data === 'object' && data.ucid) ? String(data.ucid).trim() : '';
 
     const callDoc = await Call.findOne({
       agent: user.id || user._id,
@@ -500,17 +547,27 @@ export class AvayaController {
 
     let durationSeconds = 0;
     if (callDoc) {
-      durationSeconds = Math.max(0, Math.floor((Date.now() - new Date(callDoc.createdAt).getTime()) / 1000));
+      const endTime = new Date();
+      const startTime = callDoc.createdAt ? new Date(callDoc.createdAt) : endTime;
+      durationSeconds = Math.max(0, Math.floor((endTime.getTime() - startTime.getTime()) / 1000));
       callDoc.status = 'Completed';
       callDoc.disposition = 'Call dropped';
       callDoc.duration = `${durationSeconds}s`;
       callDoc.recordingDuration = `${durationSeconds}s`;
+      if (avayaUcid && !callDoc.ucid) {
+        callDoc.ucid = avayaUcid;
+      }
+      const effectiveUcid = callDoc.ucid || avayaUcid;
+      if (effectiveUcid) {
+        callDoc.recordingUrl = buildWfoRecordingUrl(startTime, endTime, effectiveUcid);
+      }
       await callDoc.save();
     }
 
     const payload = {
       event: 'DROPPED',
       callId: callDoc?.callId,
+      ucid: callDoc?.ucid || avayaUcid || undefined,
       extension,
       durationSeconds,
       timestamp: new Date().toISOString(),

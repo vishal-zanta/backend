@@ -244,3 +244,7 @@ export const cceDashboardAnalyticsQuerySchema = z.object({
   recentCallsLimit: z.coerce.number().min(1).max(20).default(4),
 });
 
+export const approveAndAutoAssignSchema = z.object({
+  remarks: z.string().trim().max(1000).optional(),
+});
+

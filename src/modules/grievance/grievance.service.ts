@@ -15,6 +15,9 @@ import { OfficerTagging } from "../officerTagging/officerTagging.model.js";
 import { NotificationService } from "../notifications/notification.service.js";
 import { SmsService } from "../sms/sms.service.js";
 import { SlaConfig } from "../slaConfig/slaConfig.model.js";
+import { GrievanceAnalyticLog } from "./grievanceAnalyticLog.model.js";
+import { ApiError } from "../../middlewares/errorHandler.js";
+import { StatusCodes } from "http-status-codes";
 import moment from "moment";
 
 // Helper to determine the Attachment schema 'type' from mimetype
@@ -414,5 +417,179 @@ export class GrievanceService {
 
     return newGrievance;
 
+  }
+
+  /**
+   * Approve a PENDING citizen grievance (by CCE/Supervisor/Admin) and auto-assign
+   * it to an eligible officer using workflow levels & officer tagging.
+   */
+  static async approveAndAutoAssignGrievance(
+    grievanceObjectId: string,
+    actorUserId?: string,
+    remarks?: string
+  ) {
+    const grievance = await Grievance.findById(grievanceObjectId);
+    if (!grievance) {
+      throw new ApiError({
+        status: StatusCodes.NOT_FOUND,
+        message: "Grievance not found.",
+      });
+    }
+
+    if (grievance.status !== "PENDING") {
+      throw new ApiError({
+        status: StatusCodes.BAD_REQUEST,
+        message: `Only PENDING grievances can be approved. Current status is ${grievance.status}.`,
+      });
+    }
+
+    const serviceId = grievance.classification?.service?.toString();
+    const location = grievance.location;
+    const assignedOfficerId = serviceId
+      ? await GrievanceService.autoAssignOfficer(serviceId, location)
+      : null;
+
+    const actorUser: any = actorUserId
+      ? await User.findById(actorUserId).populate("roles").lean()
+      : null;
+    const actorId = (actorUser?._id || actorUserId) as any;
+    const actorName = actorUser?.name || "SYSTEM";
+    const actorRole = actorUser?.roles?.[0]?.level || "SYSTEM";
+
+    const updatePayload: any = {};
+
+    if (assignedOfficerId) {
+      const assignedTime = new Date();
+      const { deadline } = await GrievanceService.calculateSlaDeadline(
+        serviceId,
+        assignedOfficerId,
+        assignedTime
+      );
+      updatePayload.assignedOfficer = assignedOfficerId;
+      updatePayload.assignedAt = assignedTime;
+      updatePayload.slaStartDate = assignedTime;
+      updatePayload.slaDeadline = deadline;
+      updatePayload.slaEndDate = deadline;
+      updatePayload.status = "IN_PROGRESS";
+    } else {
+      updatePayload.status = "OPEN";
+    }
+
+    const updatedGrievance = await Grievance.findByIdAndUpdate(
+      grievanceObjectId,
+      { $set: updatePayload },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedGrievance) {
+      throw new ApiError({
+        status: StatusCodes.NOT_FOUND,
+        message: "Grievance not found.",
+      });
+    }
+
+    await TimelineService.logEvent({
+      grievanceId: updatedGrievance._id as any,
+      type: "STATUS_CHANGE" as any,
+      actor: {
+        id: actorId,
+        name: actorName,
+        role: actorRole,
+      },
+      metadata: timelineTemplates.STATUS_CHANGE("PENDING", updatedGrievance.status || "OPEN"),
+    });
+
+    if (remarks) {
+      await TimelineService.logEvent({
+        grievanceId: updatedGrievance._id as any,
+        type: "REMARK_ADDED" as any,
+        actor: {
+          id: actorId,
+          name: actorName,
+          role: actorRole,
+        },
+        metadata: timelineTemplates.REMARK_ADDED(remarks),
+      });
+    }
+
+    if (assignedOfficerId) {
+      if (actorId) {
+        await GrievanceAnalyticLog.create({
+          grievance: updatedGrievance._id,
+          action: "ASSIGNED",
+          actionBy: actorId,
+          assignedTo: assignedOfficerId,
+          metadata: {
+            autoAssigned: true,
+          },
+        });
+      }
+
+      const assignedUser: any = await User.findById(assignedOfficerId)
+        .populate("roles")
+        .lean();
+
+      if (assignedUser) {
+        await TimelineService.logEvent({
+          grievanceId: updatedGrievance._id as any,
+          type: "ASSIGNED",
+          actor: {
+            id: actorId,
+            name: actorName,
+            role: actorRole,
+          },
+          metadata: timelineTemplates.ASSIGNED(
+            assignedUser?.roles?.[0]?.level || "Officer",
+            assignedUser.name
+          ),
+        });
+
+        NotificationService.notifyOfficerAssignment(
+          assignedOfficerId,
+          updatedGrievance._id,
+          updatedGrievance.grievanceId
+        ).catch((e) => console.error(e));
+
+        const citizenMobile = updatedGrievance.citizenInfo?.mobile;
+        if (citizenMobile) {
+          SmsService.sendGrievanceAssigned(
+            citizenMobile,
+            updatedGrievance.grievanceId
+          ).catch((e) =>
+            console.error("[Grievance Service] SMS error for citizen assign:", e?.message)
+          );
+        }
+
+        if (assignedUser.phone) {
+          const deadlineDate = updatedGrievance.slaDeadline
+            ? new Date(updatedGrievance.slaDeadline)
+            : moment().add(48, "hours").toDate();
+          const slaDeadline = moment(deadlineDate).format("DD-MM-YYYY hh:mm A");
+          SmsService.sendOfficerTaskAssigned(
+            assignedUser.phone,
+            updatedGrievance.grievanceId,
+            slaDeadline
+          ).catch((e) =>
+            console.error("[Grievance Service] SMS error for officer assign:", e?.message)
+          );
+        }
+      }
+    } else if (serviceId) {
+      const locStr =
+        (location as any)?.block?.toString() ||
+        (location as any)?.ward?.toString() ||
+        (location as any)?.district?.toString();
+      NotificationService.notifyTaggingGap(
+        serviceId,
+        locStr,
+        updatedGrievance._id,
+        updatedGrievance.grievanceId
+      ).catch((e) => console.error(e));
+    }
+
+    return {
+      grievance: updatedGrievance,
+      autoAssigned: Boolean(assignedOfficerId),
+    };
   }
 }
