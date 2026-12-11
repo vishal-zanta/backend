@@ -14,7 +14,9 @@ export class AvayaService {
   static async makeCall(sourceExtension: string, clientNumber: string) {
     const cleaned = String(clientNumber || '').replace(/\D/g, '');
     const last10 = cleaned.length >= 10 ? cleaned.slice(-10) : cleaned;
-    const formattedClientNumber = `0${last10}`;
+    const parsedZeroCount = Number.parseInt(process.env.AVAYA_CALL_ZERO_COUNT ?? '1', 10);
+    const zeroCount = Number.isNaN(parsedZeroCount) || parsedZeroCount < 0 ? 1 : parsedZeroCount;
+    const formattedClientNumber = `${'0'.repeat(zeroCount)}${last10}`;
 
     const response = await axios.post(`${AVAYA_BASE_URL}/call`, {
       sourceExtension,
