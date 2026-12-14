@@ -19,6 +19,11 @@ interface Config {
   jwtSecret: string;
   saltRounds: number;
   googleRecaptchaSecret: string;
+  minio: {
+    endpoints: string[];
+    accessKey: string;
+    secretKey: string;
+  };
 }
 
 /**
@@ -32,6 +37,13 @@ function parseNumber(value: string | undefined, fallback: number): number {
   return isNaN(parsed) ? fallback : parsed;
 }
 
+const minioEndpointsRaw =
+  process.env.MINIO_ENDPOINTS || process.env.MINIO_ENDPOINT || "";
+const minioEndpoints = minioEndpointsRaw
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const config: Config = {
   port: parseNumber(process.env.PORT, 3000),
   nodeEnv: (process.env.NODE_ENV as Config["nodeEnv"]) || "development",
@@ -39,6 +51,11 @@ const config: Config = {
   jwtSecret: process.env.JWT_SECRET || "",
   saltRounds: parseNumber(process.env.SALT_ROUNDS, 10),
   googleRecaptchaSecret: process.env.GOOGLE_RECAPTCHA_SECRET ||"",
+  minio: {
+    endpoints: minioEndpoints,
+    accessKey: process.env.MINIO_ACCESS_KEY || "",
+    secretKey: process.env.MINIO_SECRET_KEY || "",
+  },
 };
 
 if (!config.databaseUrl) {

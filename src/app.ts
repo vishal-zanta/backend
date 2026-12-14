@@ -6,6 +6,7 @@ import http from "http";
 import connectDB from "./db/mongo.js";
 import mongoose from "mongoose";
 import { initRedis, isRedisAvailable } from "./libs/redis.lib.js";
+import { StorageService } from "./libs/storage.lib.js";
 import config from "./config/index.js";
 import { initSocket } from "./config/socket.js";
 import apiLogger from "./middlewares/logger.js";
@@ -43,7 +44,62 @@ app.use(express.json({
   },
 }));
 app.use(express.urlencoded({ extended: true }));
-app.use(express.static("public"));
+app.use("/uploads", async (req: Request, res: Response, next: NextFunction) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return next();
+  }
+
+  let key = "";
+  try {
+    key = decodeURIComponent(req.path.replace(/^\/+/, ""));
+  } catch {
+    return res.status(400).json({ status: 400, success: false, message: "Invalid file path" });
+  }
+  if (!key) {
+    return res.status(404).json({ status: 404, success: false, message: "File not found" });
+  }
+
+  try {
+    const file = await StorageService.getFileStream(key, req.headers.range);
+    if (!file) {
+      return res.status(404).json({ status: 404, success: false, message: "File not found" });
+    }
+
+    res.setHeader("Content-Type", file.contentType);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    if (file.acceptRanges) res.setHeader("Accept-Ranges", file.acceptRanges);
+    if (file.contentLength !== undefined) res.setHeader("Content-Length", String(file.contentLength));
+    if (file.contentRange) res.setHeader("Content-Range", file.contentRange);
+    if (file.etag) res.setHeader("ETag", file.etag);
+    if (file.lastModified) res.setHeader("Last-Modified", file.lastModified.toUTCString());
+
+    res.status(file.statusCode);
+    if (req.method === "HEAD") {
+      file.stream.destroy();
+      return res.end();
+    }
+
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        file.stream.destroy();
+      }
+    });
+    file.stream.on("error", (err) => {
+      console.error(`[StorageService] Stream error for ${key}:`, err);
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else {
+        res.destroy();
+      }
+    });
+    file.stream.pipe(res);
+  } catch (err) {
+    console.error(`[StorageService] Failed to serve ${key} from MinIO:`, err);
+    if (!res.headersSent) {
+      return res.status(502).json({ status: 502, success: false, message: "Storage service unavailable" });
+    }
+  }
+});
 app.use(apiLogger);
 
 // Connect to MongoDB
@@ -100,6 +156,7 @@ app.get("/health", (_req: Request, res: Response) => {
       services: {
         database: isDbConnected ? "connected" : "disconnected",
         redis: isRedisConnected ? "connected" : "disconnected",
+        storage: StorageService.getStorageStatus(),
       },
     },
   });
