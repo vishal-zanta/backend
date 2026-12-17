@@ -279,6 +279,46 @@ function buildDashboardTrendBuckets(
   return buckets;
 }
 
+/**
+ * Maps CRM status query strings to an ExternalGrievance status filter.
+ * When IN_PROGRESS is requested, matches all external statuses except PENDING
+ * (and excludes RESOLVED/CLOSED unless explicitly requested).
+ */
+function buildExternalStatusFilter(status: string): Record<string, any> | undefined {
+  const statusTokens = status
+    .split(",")
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+
+  if (statusTokens.length === 0) return undefined;
+
+  if (statusTokens.includes("IN_PROGRESS")) {
+    const excludedStatuses: string[] = [];
+    if (!statusTokens.includes("PENDING")) excludedStatuses.push("PENDING");
+    if (!statusTokens.includes("RESOLVED")) excludedStatuses.push("RESOLVED");
+    if (!statusTokens.includes("CLOSED")) excludedStatuses.push("CLOSED");
+
+    return excludedStatuses.length > 0 ? { $nin: excludedStatuses } : undefined;
+  }
+
+  const extStatusList = new Set<string>();
+  for (const s of statusTokens) {
+    extStatusList.add(s);
+    if (s === "OPEN") {
+      extStatusList.add("REGISTERED");
+      extStatusList.add("PENDING");
+      extStatusList.add("OPEN");
+      extStatusList.add("IN_PROGRESS");
+      extStatusList.add("INPROGRESS");
+    } else if (s === "RESOLVED" || s === "CLOSED") {
+      extStatusList.add("RESOLVED");
+      extStatusList.add("CLOSED");
+    }
+  }
+
+  return { $in: Array.from(extStatusList) };
+}
+
 export class GrievanceController {
   /**
    * Get all calls and emails connected to a grievance
@@ -1293,12 +1333,10 @@ export class GrievanceController {
         }
 
         if (status) {
-          extQuery.status = {
-            $in: status
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean),
-          };
+          const statusFilter = buildExternalStatusFilter(status);
+          if (statusFilter) {
+            extQuery.status = statusFilter;
+          }
         }
 
         if (extDeptCodes.length > 0) {
@@ -2767,25 +2805,10 @@ export class GrievanceController {
       // External Grievance query
       const extQuery: any = {};
       if (status) {
-        const statusTokens = status.split(",").map((s) => s.trim().toUpperCase());
-        const extStatusList = new Set<string>();
-
-        for (const s of statusTokens) {
-          extStatusList.add(s);
-          // Map common CRM grievance statuses to external department statuses
-          if (s === "IN_PROGRESS" || s === "OPEN") {
-            extStatusList.add("REGISTERED");
-            extStatusList.add("PENDING");
-            extStatusList.add("OPEN");
-            extStatusList.add("IN_PROGRESS");
-            extStatusList.add("INPROGRESS");
-          } else if (s === "RESOLVED" || s === "CLOSED") {
-            extStatusList.add("RESOLVED");
-            extStatusList.add("CLOSED");
-          }
+        const statusFilter = buildExternalStatusFilter(status);
+        if (statusFilter) {
+          extQuery.status = statusFilter;
         }
-
-        extQuery.status = { $in: Array.from(extStatusList) };
       }
       if (extDeptCodes.length > 0) {
         extQuery.departmentCode = { $in: extDeptCodes };
