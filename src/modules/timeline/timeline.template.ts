@@ -10,8 +10,9 @@ export const timelineTemplates = {
   }),
 
   STATUS_CHANGE: (oldStatus: string, newStatus: string, remarks?: string) => ({
-    description: `Status changed to ${newStatus}${remarks ? `. Reason/Remark: ${remarks}` : ''}`,
-    description_local: `स्थिति बदलकर ${newStatus} कर दी गई${remarks ? `. कारण/टिप्पणी: ${remarks}` : ''}`,
+    description: remarks || '',
+    description_local: remarks || '',
+    status: newStatus,
   }),
 
   ASSIGNED: (assigneeRole: string, assigneeName: string) => ({

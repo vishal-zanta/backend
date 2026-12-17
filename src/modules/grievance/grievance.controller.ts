@@ -1238,9 +1238,7 @@ export class GrievanceController {
 
       const hasDeptFilter = deptTokens.length > 0;
       const shouldFetchInternal = Boolean(status) || !hasDeptFilter || deptObjectIds.length > 0;
-      const shouldFetchExternal = hasDeptFilter
-        ? extDeptCodes.length > 0
-        : !status;
+      const shouldFetchExternal = !hasDeptFilter || extDeptCodes.length > 0;
 
       // Fetch internal grievances only if no department filter was passed, or if specific internal department ObjectIds were requested
       let internalGrievances: any[] = [];
@@ -1292,6 +1290,15 @@ export class GrievanceController {
             { internalId: new RegExp(search, "i") },
             { mobile: new RegExp(search, "i") },
           ];
+        }
+
+        if (status) {
+          extQuery.status = {
+            $in: status
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean),
+          };
         }
 
         if (extDeptCodes.length > 0) {

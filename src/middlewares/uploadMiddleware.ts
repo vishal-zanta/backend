@@ -7,10 +7,26 @@ const storage = multer.memoryStorage();
 
 const fileFilter = (req: any, file: Express.Multer.File, cb: multer.FileFilterCallback) => {
   const allowedMimeTypes = [
-    "image/jpeg", "image/png", "image/webp","video/mp4", "audio/mpeg"
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+    "image/heic-sequence",
+    "image/heif-sequence",
+    "video/mp4",
+    "audio/mpeg",
   ];
 
-  if (allowedMimeTypes.includes(file.mimetype)) {
+  const ext = file.originalname?.split(".").pop()?.toLowerCase();
+  const isHeicByExt =
+    (ext === "heic" || ext === "heif") &&
+    (!file.mimetype || file.mimetype === "application/octet-stream");
+
+  if (allowedMimeTypes.includes(file.mimetype?.toLowerCase()) || isHeicByExt) {
+    if (isHeicByExt) {
+      file.mimetype = ext === "heif" ? "image/heif" : "image/heic";
+    }
     cb(null, true);
   } else {
     cb( new ApiError({ status: 400, message: "Invalid file type. Only standard images, documents, audio and video are allowed." }));
