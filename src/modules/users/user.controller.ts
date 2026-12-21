@@ -14,6 +14,7 @@ import { ROLES } from '../../config/roles.config.js';
 import { ActivityService } from '../activity/activity.service.js';
 import { Call } from '../call/call.model.js';
 import { AvayaService } from '../avaya/avaya.service.js';
+import { AgentStatusService } from '../avaya/agentStatus.service.js';
 import { getIO } from '../../config/socket.js';
 import moment from 'moment';
 
@@ -638,10 +639,8 @@ export class UserController {
         ]
       : agentDocs;
 
-    // 2. Active Calls lookup in Call collection
-    const activeCalls = await Call.find({
-      status: { $in: ['In Call', 'Ringing', 'Initiated'] },
-    })
+    // 2. Active Calls lookup in Call collection (bounded by recency so stale records don't stick)
+    const activeCalls = await Call.find(AgentStatusService.getRecentActiveCallFilter())
       .select('agent callId status duration createdAt')
       .lean();
 
@@ -680,17 +679,13 @@ export class UserController {
       io = getIO();
     } catch (e) {}
 
-    // 5. Avaya Agent Status lookup in parallel with 2s timeout
-    const avayaResults = await Promise.allSettled(
-      allUsersToProcess.map(async (u) => {
-        const agentId = u.cceConfig?.agentId;
-        if (!agentId) return null;
-        try {
-          return await AvayaService.getAgentStatus(agentId, { timeout: 2000 });
-        } catch (e) {
-          return null;
-        }
-      })
+    // 5. Real-time Avaya Agent Status lookup via Redis (sub-millisecond, HTTP fallback if Redis down)
+    const agentIds = allUsersToProcess
+      .map((u) => u.cceConfig?.agentId)
+      .filter(Boolean) as string[];
+
+    const avayaStatusMap = await AgentStatusService.getAgentStatuses(agentIds, (agentId) =>
+      AvayaService.getAgentStatus(agentId, { timeout: 2000 })
     );
 
     let oncallCount = 0;
@@ -700,7 +695,7 @@ export class UserController {
     let notAvailableCount = 0;
 
     const agents = await Promise.all(
-      allUsersToProcess.map(async (agent: any, idx: number) => {
+      allUsersToProcess.map(async (agent: any) => {
         const aId = agent._id.toString();
         const isThisUserSupervisor = targetSupervisorId
           ? aId === targetSupervisorId
@@ -724,27 +719,44 @@ export class UserController {
 
         const isOnline = (isSocketConnected || isRedisOnline) && !isLoggedOut;
 
-        // Active call check
-        const activeCall = activeCallMap.get(aId);
-
-        // Avaya status check
-        const avayaRes = avayaResults[idx];
-        const avayaData = avayaRes.status === 'fulfilled' ? avayaRes.value : null;
+        // Avaya real-time status check (primary source of truth for telephony state)
+        const agentId = agent.cceConfig?.agentId;
+        const avayaData = agentId ? avayaStatusMap.get(agentId) || null : null;
         const isAvayaConnected =
           !!agent.cceConfig?.extension &&
-          !!agent.cceConfig?.agentId &&
+          !!agentId &&
           (avayaData?.isLoggedIn === true ||
-            (avayaData?.state && avayaData.state !== 'LOGGED_OUT' && avayaData.state !== 'UNKNOWN'));
+            (avayaData?.state &&
+              avayaData.state !== 'LOGGED_OUT' &&
+              avayaData.state !== 'OFFLINE' &&
+              avayaData.state !== 'UNKNOWN'));
+
+        const isAvayaOnCall =
+          avayaData?.hasActiveCall === true ||
+          AgentStatusService.isLiveCallState(avayaData?.state);
+
+        // MongoDB activeCall is only used when Avaya hasn't explicitly reported non-call state
+        const dbActiveCall = activeCallMap.get(aId);
+        const isOnCall =
+          isAvayaOnCall ||
+          (!!dbActiveCall && isOnline && !AgentStatusService.isExplicitlyNotOnCall(avayaData));
+
+        const isOnBreak = Boolean(
+          agent.isBreak ||
+          avayaData?.isBreak ||
+          avayaData?.state === 'NOT_READY' ||
+          avayaData?.state === 'BREAK'
+        );
 
         // Determine Status: 'oncall' | 'break' | 'offline' | 'notavailable' | 'available'
         let status: 'oncall' | 'available' | 'break' | 'offline' | 'notavailable';
         let statusLabel: string;
 
-        if (activeCall) {
+        if (isOnCall) {
           status = 'oncall';
           statusLabel = 'On Call';
           oncallCount++;
-        } else if (agent.isBreak) {
+        } else if (isOnBreak) {
           status = 'break';
           statusLabel = 'On Break';
           breakCount++;
@@ -780,14 +792,19 @@ export class UserController {
           extension: agent.cceConfig?.extension || null,
           status,
           statusLabel,
-          isBreak: !!agent.isBreak,
+          isBreak: isOnBreak,
           isCrmOnline: isOnline,
           isAvayaConnected,
-          activeCall: activeCall
-            ? {
-                callId: activeCall.callId,
-                status: activeCall.status,
-              }
+          activeCall: isOnCall
+            ? dbActiveCall
+              ? {
+                  callId: dbActiveCall.callId,
+                  status: dbActiveCall.status,
+                }
+              : {
+                  callId: null,
+                  status: avayaData?.callStatus || avayaData?.state || 'ON_CALL',
+                }
             : null,
           todayCallsCount: todayCallsMap.get(aId) || 0,
           todayCallCount: todayCallsMap.get(aId) || 0,

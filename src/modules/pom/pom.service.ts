@@ -137,8 +137,16 @@ export class PomService {
       phoneNumber1,
       customAttributeList: [
         {
-          attributeName: "ComplaintNumber",
+          attributeName: "ticketNumber",
           attributeValue: grievance.grievanceId,
+        },
+        {
+          attributeName: "userContactID",
+          attributeValue: userContactID,
+        },
+        {
+          attributeName: "phoneNumber1",
+          attributeValue: phoneNumber1,
         },
         {
           attributeName: "ivrLanguage",

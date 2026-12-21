@@ -20,7 +20,7 @@ import { resolveBreakReason } from '../breaks/break.constants.js';
 
 const WFO_RECORDING_BASE_URL =
   process.env.WFO_RECORDING_BASE_URL ||
-  'http://192.168.100.52/wfo/Ultra/DynaAsp/vCRMQuery.aspx';
+  'https://10.144.30.55/Ultra/DynaAsp/vCRMQuery.aspx';
 
 const istFormatter = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Kolkata',
@@ -748,10 +748,8 @@ export class AvayaController {
 
     const parentSupervisorId = currentUser?.supervisor?.toString();
 
-    // 2. Find all agents currently busy in an ongoing call
-    const activeCalls = await Call.find({
-      status: { $in: ['In Call', 'Ringing', 'Initiated'] }
-    }).select('agent').lean();
+    // 2. Find agents with recent ongoing calls in MongoDB (bounded by recency)
+    const activeCalls = await Call.find(AgentStatusService.getRecentActiveCallFilter()).select('agent').lean();
 
     const busyAgentIds = new Set(
       activeCalls.map((c: any) => c.agent?.toString()).filter(Boolean)
@@ -787,54 +785,44 @@ export class AvayaController {
       io = getIO();
     } catch (e) {}
 
-    // First filter out users who are on break, logged out, busy in call, or offline
-    const eligibleCandidates: Array<{ user: any; isLiveOnline: boolean }> = [];
-
-    for (const u of candidateUsers) {
-      const uId = u._id.toString();
-
-      // Strict safety check: Skip if on break
-      if (u.isBreak) continue;
-
-      // Strict safety check: Skip if logged out
+    // Filter out users on break, logged out, or offline in parallel
+    const preFiltered = candidateUsers.filter((u) => {
+      if (u.isBreak) return false;
       if (u.adminLogout && u.lastLogin && new Date(u.adminLogout).getTime() >= new Date(u.lastLogin).getTime()) {
-        continue;
+        return false;
       }
+      return true;
+    });
 
-      // Skip if agent is currently busy on another active call
-      if (busyAgentIds.has(uId)) {
-        continue;
-      }
-
-      // Live presence check (socket connection or Redis heartbeat)
-      const isSocketConnected = io ? (io.sockets?.adapter?.rooms?.get(uId)?.size ?? 0) > 0 : false;
-      let isRedisOnline = false;
-      try {
-        const activity = await ActivityService.getUserActivity(uId);
-        isRedisOnline = !!activity?.isOnline;
-      } catch (e) {}
-
-      const isLiveOnline = isSocketConnected || isRedisOnline;
-
-      // If client requests onlineOnly=true, filter out users without active socket/redis heartbeat
-      if (req.query.onlineOnly === 'true' && !isLiveOnline) {
-        continue;
-      }
-
-      eligibleCandidates.push({ user: u, isLiveOnline });
-    }
-
-    // Check Avaya state in parallel for eligible candidates
-    const avayaResults = await Promise.allSettled(
-      eligibleCandidates.map(async ({ user: candUser }) => {
-        const agentId = candUser.cceConfig?.agentId;
-        if (!agentId) return null;
+    const activityResults = await Promise.all(
+      preFiltered.map(async (u) => {
+        const uId = u._id.toString();
+        const isSocketConnected = io ? (io.sockets?.adapter?.rooms?.get(uId)?.size ?? 0) > 0 : false;
+        let isRedisOnline = false;
         try {
-          return await AvayaService.getAgentStatus(agentId, { timeout: 4000 });
-        } catch (e) {
-          return null;
-        }
+          const activity = await ActivityService.getUserActivity(uId);
+          isRedisOnline = !!activity?.isOnline;
+        } catch (e) {}
+        return isSocketConnected || isRedisOnline;
       })
+    );
+
+    const eligibleCandidates: Array<{ user: any; isLiveOnline: boolean }> = [];
+    preFiltered.forEach((u, idx) => {
+      const isLiveOnline = activityResults[idx];
+      if (req.query.onlineOnly === 'true' && !isLiveOnline) {
+        return;
+      }
+      eligibleCandidates.push({ user: u, isLiveOnline });
+    });
+
+    // Check real-time Avaya state via Redis (sub-millisecond, HTTP fallback if Redis down)
+    const targetAgentIds = eligibleCandidates
+      .map(({ user: candUser }) => candUser.cceConfig?.agentId)
+      .filter(Boolean) as string[];
+
+    const avayaStatusMap = await AgentStatusService.getAgentStatuses(targetAgentIds, (agentId) =>
+      AvayaService.getAgentStatus(agentId, { timeout: 2000 })
     );
 
     let parentSupervisor: any = null;
@@ -844,18 +832,27 @@ export class AvayaController {
 
     for (let i = 0; i < eligibleCandidates.length; i++) {
       const { user: u, isLiveOnline } = eligibleCandidates[i];
-      const avayaRes = avayaResults[i];
-      const avayaStatus = avayaRes.status === 'fulfilled' ? avayaRes.value : null;
+      const uId = u._id.toString();
+      const agentId = u.cceConfig?.agentId;
+      const avayaStatus = agentId ? avayaStatusMap.get(agentId) || null : null;
 
       const avayaState = avayaStatus?.state || avayaStatus?.data?.state;
       const isLoggedIn = avayaStatus?.isLoggedIn ?? avayaStatus?.data?.isLoggedIn;
+      const hasActiveCall = avayaStatus?.hasActiveCall ?? avayaStatus?.data?.hasActiveCall ?? false;
 
-      // Only show agents whose Avaya status is READY_FREE
-      if (avayaState !== 'READY_FREE' || isLoggedIn === false) {
+      // Only show agents whose Avaya status is READY_FREE/READY and not on an active call
+      if (
+        (avayaState !== 'READY_FREE' && avayaState !== 'READY') ||
+        isLoggedIn === false ||
+        hasActiveCall
+      ) {
         continue;
       }
 
-      const uId = u._id.toString();
+      // Secondary guard: if Avaya status wasn't explicit, respect recent MongoDB active call
+      if (!avayaStatus && busyAgentIds.has(uId)) {
+        continue;
+      }
       const isSuper = (u.roles as any[])?.some(
         (r: any) => r.level?.toLowerCase() === 'supervisor' || r.designationEnglish?.toLowerCase().includes('supervisor')
       );
@@ -963,7 +960,7 @@ export class AvayaController {
 
     const activeCall = await Call.findOne({
       agent: user.id || user._id,
-      status: { $in: ['Ringing', 'In Call', 'Initiated', 'Pending'] }
+      ...AgentStatusService.getRecentActiveCallFilter(true)
     }).sort({ createdAt: -1 }).lean();
 
     const avayaState = String(avayaStatus?.state || avayaStatus?.data?.state || '').toUpperCase().trim();
@@ -981,14 +978,15 @@ export class AvayaController {
       : { reasonCode: 0, breakReason: '' };
 
     let unifiedStatus = 'OFFLINE';
+    const avayaIdleOrOffline = AgentStatusService.isExplicitlyNotOnCall(avayaStatus);
 
     if (!avayaStatus?.isLoggedIn || avayaState === 'LOGGED_OUT' || avayaState === 'OFFLINE' || avayaState === 'UNKNOWN') {
       unifiedStatus = 'OFFLINE';
     } else if (isOnBreak) {
       unifiedStatus = 'ON_BREAK';
-    } else if (activeCall?.status === 'Ringing' || avayaState === 'RINGING') {
+    } else if (avayaState === 'RINGING' || (!avayaIdleOrOffline && activeCall?.status === 'Ringing')) {
       unifiedStatus = 'RINGING';
-    } else if (activeCall?.status === 'In Call' || avayaState === 'ON_CALL') {
+    } else if (AgentStatusService.isLiveCallState(avayaState) || (!avayaIdleOrOffline && activeCall?.status === 'In Call')) {
       unifiedStatus = 'IN_CALL';
     } else if (avayaState === 'COOLDOWN' || avayaState === 'WORKING_AFTER_CALL') {
       unifiedStatus = 'COOLDOWN';

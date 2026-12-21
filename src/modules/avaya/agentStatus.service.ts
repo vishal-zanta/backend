@@ -254,6 +254,84 @@ export class AgentStatusService {
   }
 
   /**
+   * Batch fetch live agent statuses from Redis in parallel (sub-millisecond at scale).
+   * Falls back to `httpFallback` only when Redis is unavailable.
+   */
+  static async getAgentStatuses(
+    agentIds: string[],
+    httpFallback?: (agentId: string) => Promise<any>
+  ): Promise<Map<string, any>> {
+    const uniqueIds = Array.from(
+      new Set(agentIds.map((id) => String(id || "").trim()).filter(Boolean))
+    );
+    const statusMap = new Map<string, any>();
+    if (uniqueIds.length === 0) return statusMap;
+
+    if (isRedisAvailable()) {
+      const results = await Promise.all(uniqueIds.map((id) => this.getAgentStatus(id)));
+      uniqueIds.forEach((id, idx) => {
+        statusMap.set(id, results[idx]);
+      });
+      return statusMap;
+    }
+
+    if (httpFallback) {
+      const results = await Promise.allSettled(uniqueIds.map((id) => httpFallback(id)));
+      uniqueIds.forEach((id, idx) => {
+        const res = results[idx];
+        statusMap.set(id, res.status === "fulfilled" ? res.value : null);
+      });
+    }
+
+    return statusMap;
+  }
+
+  /**
+   * Whether an Avaya/Redis state string represents an active call.
+   */
+  static isLiveCallState(state?: string): boolean {
+    const normalized = String(state || "").toUpperCase().trim();
+    return ["RINGING", "ON_CALL", "TALKING", "HELD", "CONSULTING", "CONFERENCE"].includes(normalized);
+  }
+
+  /**
+   * Whether Avaya/Redis explicitly confirms the agent is NOT on a call (idle, break, or offline).
+   */
+  static isExplicitlyNotOnCall(avayaData: any): boolean {
+    if (!avayaData || avayaData.hasActiveCall === true) return false;
+    const normalized = String(avayaData.state || avayaData.data?.state || "").toUpperCase().trim();
+    return [
+      "READY_FREE",
+      "READY",
+      "OFFLINE",
+      "LOGGED_OUT",
+      "NOT_READY",
+      "BREAK",
+      "COOLDOWN",
+      "WORKING_AFTER_CALL",
+    ].includes(normalized);
+  }
+
+  /**
+   * MongoDB filter for recent active calls so stale unclosed Call records never poison live status.
+   */
+  static getRecentActiveCallFilter(includePending = false) {
+    const now = Date.now();
+    const fiveMinutesAgo = new Date(now - 5 * 60 * 1000);
+    const fourHoursAgo = new Date(now - 4 * 60 * 60 * 1000);
+    const preConnectStatuses = includePending
+      ? ["Ringing", "Initiated", "Pending"]
+      : ["Ringing", "Initiated"];
+
+    return {
+      $or: [
+        { status: { $in: preConnectStatuses }, createdAt: { $gte: fiveMinutesAgo } },
+        { status: "In Call", createdAt: { $gte: fourHoursAgo } },
+      ],
+    };
+  }
+
+  /**
    * Update agent status in Redis
    * Preserves stateStartTime across active call sub-states (hold, consult, conference, unhold)
    */

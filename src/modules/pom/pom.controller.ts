@@ -26,11 +26,17 @@ export class PomController {
 
     if (isRedisAvailable()) {
       try {
-        await pomWebhookQueue.add("pom-webhook", validation.data);
+        const job = await pomWebhookQueue.add("pom-webhook", validation.data);
         return new ApiResponse({
           res,
           status: StatusCodes.OK,
           message: "Success",
+          data: {
+            received: true,
+            queued: true,
+            jobId: job.id ?? null,
+            payload: validation.data,
+          },
         });
       } catch (err) {
         console.error(
@@ -40,12 +46,18 @@ export class PomController {
       }
     }
 
-    await PomService.recordWebhookEvent(validation.data);
+    const record = await PomService.recordWebhookEvent(validation.data);
 
     return new ApiResponse({
       res,
       status: StatusCodes.OK,
       message: "Success",
+      data: {
+        received: true,
+        queued: false,
+        recordId: record._id,
+        payload: validation.data,
+      },
     });
   });
 }
