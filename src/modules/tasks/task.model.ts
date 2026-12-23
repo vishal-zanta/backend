@@ -1,10 +1,12 @@
 import mongoose, { Schema, Document } from "mongoose";
 
 export type TaskPriority = "LOW" | "MEDIUM" | "HIGH";
+export type TaskGrievanceModel = "Grievance" | "ExternalGrievance";
 
 export interface ITask extends Document {
   cce: mongoose.Types.ObjectId;
   grievance: mongoose.Types.ObjectId | null;
+  grievanceModel: TaskGrievanceModel;
   title: string;
   notes: string;
   isCompleted: boolean;
@@ -25,9 +27,14 @@ const taskSchema = new Schema<ITask>(
     },
     grievance: {
       type: Schema.Types.ObjectId,
-      ref: "Grievance",
+      refPath: "grievanceModel",
       default: null,
       index: true,
+    },
+    grievanceModel: {
+      type: String,
+      enum: ["Grievance", "ExternalGrievance"],
+      default: "Grievance",
     },
     title: {
       type: String,

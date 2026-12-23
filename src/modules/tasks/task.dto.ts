@@ -22,6 +22,7 @@ export const createTaskSchema = z
       .regex(objectIdRegex, "Invalid grievanceId format")
       .nullable()
       .optional(),
+    grievanceType: z.enum(["INTERNAL", "EXTERNAL"]).optional(),
     priority: taskPriorityEnum.optional().default("MEDIUM"),
     dueDate: z.coerce.date().nullable().optional(),
   })
@@ -45,6 +46,7 @@ export const updateTaskSchema = z
       .regex(objectIdRegex, "Invalid grievanceId format")
       .nullable()
       .optional(),
+    grievanceType: z.enum(["INTERNAL", "EXTERNAL"]).optional(),
     priority: taskPriorityEnum.optional(),
     dueDate: z.coerce.date().nullable().optional(),
     isCompleted: z.boolean().optional(),

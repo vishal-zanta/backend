@@ -6,7 +6,8 @@ import { asyncHandler } from "../../middlewares/asyncHandler.js";
 import { ApiError } from "../../middlewares/errorHandler.js";
 import ApiResponse from "../../utils/apiResponse.js";
 import { Grievance } from "../grievance/grievance.model.js";
-import { Task } from "./task.model.js";
+import { ExternalGrievance } from "../externalGrievance/externalGrievance.model.js";
+import { Task, type TaskGrievanceModel } from "./task.model.js";
 import {
   createTaskSchema,
   listTasksQuerySchema,
@@ -14,7 +15,7 @@ import {
 } from "./task.dto.js";
 
 const GRIEVANCE_POPULATE_FIELDS =
-  "grievanceId status assignedPriority citizenInfo.fullName citizenInfo.mobile";
+  "grievanceId status assignedPriority citizenInfo.fullName citizenInfo.mobile internalId externalComplaintId departmentCode mobile apiSyncStatus";
 
 function parseWithSchema<T extends z.ZodTypeAny>(
   schema: T,
@@ -57,14 +58,29 @@ function parseTaskIdParam(req: Request): string {
   return id;
 }
 
-async function ensureGrievanceExists(grievanceId: string): Promise<void> {
-  const exists = await Grievance.exists({ _id: grievanceId });
-  if (!exists) {
-    throw new ApiError({
-      status: StatusCodes.NOT_FOUND,
-      message: "Referenced grievance not found",
-    });
+async function resolveGrievanceRef(
+  grievanceId: string,
+  grievanceType?: "INTERNAL" | "EXTERNAL"
+): Promise<TaskGrievanceModel> {
+  if (grievanceType === "EXTERNAL") {
+    const extExists = await ExternalGrievance.exists({ _id: grievanceId });
+    if (extExists) return "ExternalGrievance";
+  } else if (grievanceType === "INTERNAL") {
+    const intExists = await Grievance.exists({ _id: grievanceId });
+    if (intExists) return "Grievance";
+  } else {
+    const [intExists, extExists] = await Promise.all([
+      Grievance.exists({ _id: grievanceId }),
+      ExternalGrievance.exists({ _id: grievanceId }),
+    ]);
+    if (intExists) return "Grievance";
+    if (extExists) return "ExternalGrievance";
   }
+
+  throw new ApiError({
+    status: StatusCodes.NOT_FOUND,
+    message: "Referenced grievance not found",
+  });
 }
 
 export class TaskController {
@@ -75,8 +91,12 @@ export class TaskController {
     const cceId = getAuthenticatedCceId(req);
     const body = parseWithSchema(createTaskSchema, req.body);
 
+    let grievanceModel: TaskGrievanceModel = "Grievance";
     if (body.grievanceId) {
-      await ensureGrievanceExists(body.grievanceId);
+      grievanceModel = await resolveGrievanceRef(
+        body.grievanceId,
+        body.grievanceType
+      );
     }
 
     const task = await Task.create({
@@ -84,6 +104,7 @@ export class TaskController {
       title: body.title,
       notes: body.notes,
       grievance: body.grievanceId ?? null,
+      grievanceModel,
       priority: body.priority,
       dueDate: body.dueDate ?? null,
     });
@@ -184,11 +205,16 @@ export class TaskController {
     const taskId = parseTaskIdParam(req);
     const body = parseWithSchema(updateTaskSchema, req.body);
 
+    const updateFields: Record<string, unknown> = {};
     if (body.grievanceId) {
-      await ensureGrievanceExists(body.grievanceId);
+      updateFields.grievanceModel = await resolveGrievanceRef(
+        body.grievanceId,
+        body.grievanceType
+      );
+    } else if (body.grievanceId === null) {
+      updateFields.grievanceModel = "Grievance";
     }
 
-    const updateFields: Record<string, unknown> = {};
     if (body.title !== undefined) updateFields.title = body.title;
     if (body.notes !== undefined) updateFields.notes = body.notes;
     if (body.grievanceId !== undefined) updateFields.grievance = body.grievanceId;

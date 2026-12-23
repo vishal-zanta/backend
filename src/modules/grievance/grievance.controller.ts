@@ -45,6 +45,7 @@ import {
 import { AuditService } from "../audit/audit.service.js";
 import { SlaConfig } from "../slaConfig/slaConfig.model.js";
 import { ExternalGrievance } from "../externalGrievance/externalGrievance.model.js";
+import { ExternalIntegrationService } from "../externalGrievance/integrationFactory.js";
 import { WorkflowLevel } from "../workflowLevel/workflowLevel.model.js";
 import { Call } from "../call/call.model.js";
 import { Email } from "../email/email.model.js";
@@ -1261,8 +1262,18 @@ export class GrievanceController {
       // Parse department and departmentCode filters:
       // department can contain comma-separated MongoDB ObjectIds and/or external department codes
       const deptTokens = [
-        ...(department ? department.split(",").map((d) => d.trim()).filter(Boolean) : []),
-        ...(departmentCode ? departmentCode.split(",").map((d) => d.trim()).filter(Boolean) : []),
+        ...(department
+          ? department
+              .split(",")
+              .map((d) => d.trim())
+              .filter((d) => Boolean(d) && d.toLowerCase() !== "all")
+          : []),
+        ...(departmentCode
+          ? departmentCode
+              .split(",")
+              .map((d) => d.trim())
+              .filter((d) => Boolean(d) && d.toLowerCase() !== "all")
+          : []),
       ];
 
       const deptObjectIds: string[] = [];
@@ -2715,8 +2726,18 @@ export class GrievanceController {
       // Parse department and departmentCode filters:
       // department can contain comma-separated MongoDB ObjectIds and/or external department codes
       const deptTokens = [
-        ...(department ? department.split(",").map((d) => d.trim()).filter(Boolean) : []),
-        ...(departmentCode ? departmentCode.split(",").map((d) => d.trim()).filter(Boolean) : []),
+        ...(department
+          ? department
+              .split(",")
+              .map((d) => d.trim())
+              .filter((d) => Boolean(d) && d.toLowerCase() !== "all")
+          : []),
+        ...(departmentCode
+          ? departmentCode
+              .split(",")
+              .map((d) => d.trim())
+              .filter((d) => Boolean(d) && d.toLowerCase() !== "all")
+          : []),
       ];
 
       const deptObjectIds: string[] = [];
@@ -2762,8 +2783,8 @@ export class GrievanceController {
         };
       }
 
-      // All internal grievances matching status/filters are included
-      const shouldFetchInternal = true;
+      // Skip internal grievances when a department filter is applied with no internal department ObjectIds
+      const shouldFetchInternal = !hasDeptFilter || deptObjectIds.length > 0;
       // feedback=true/false and district (internal District ObjectId) are internal-only filters; skip external when applied
       const shouldFetchExternal =
         (!hasDeptFilter || extDeptCodes.length > 0) &&
@@ -4624,7 +4645,24 @@ export class GrievanceController {
         });
       }
 
-      const grievance = await Grievance.findOne({ grievanceId: id })
+      const publicTimelineTypes: any[] = [
+        "COMPLAINT_REGISTERED",
+        "STATUS_CHANGE",
+        "RESOLVED",
+        "COMPLAINT_CLOSED",
+        "CITIZEN_FEEDBACK",
+      ];
+
+      const maskPhoneNumber = (phone?: string | null) => {
+        if (!phone) return phone;
+        return phone.length > 4
+          ? "X".repeat(phone.length - 4) + phone.slice(-4)
+          : phone;
+      };
+
+      const grievanceIdParam = Array.isArray(id) ? id[0] : id;
+
+      const grievance = await Grievance.findOne({ grievanceId: grievanceIdParam })
         .select(
           "grievanceId status classification citizenInfo assignedOfficer createdAt",
         )
@@ -4637,55 +4675,157 @@ export class GrievanceController {
           select: "name",
         });
 
-      if (!grievance) {
+      if (grievance) {
+        const timeline = await TimelineService.getTimelineHistory(
+          grievance._id.toString(),
+          publicTimelineTypes,
+        );
+
+        const maskedCitizenInfo = grievance.citizenInfo
+          ? JSON.parse(JSON.stringify(grievance.citizenInfo))
+          : null;
+
+        if (maskedCitizenInfo) {
+          if (maskedCitizenInfo.mobile) {
+            maskedCitizenInfo.mobile = maskPhoneNumber(maskedCitizenInfo.mobile);
+          }
+          if (maskedCitizenInfo.alternateMobile) {
+            maskedCitizenInfo.alternateMobile = maskPhoneNumber(
+              maskedCitizenInfo.alternateMobile,
+            );
+          }
+        }
+
+        // Format response to strictly include required fields only
+        const responseData = {
+          grievanceId: grievance.grievanceId,
+          grievanceType: "INTERNAL",
+          status: grievance.status,
+          service: grievance.classification?.service,
+          citizenInfo: maskedCitizenInfo,
+          assignedOfficer: grievance.assignedOfficer,
+          timeline,
+        };
+
+        return new ApiResponse({
+          res,
+          status: 200,
+          data: responseData,
+          message: "Grievance status retrieved successfully",
+        });
+      }
+
+      // Fallback to ExternalGrievance if not found in internal grievances
+      const externalGrievance = await ExternalGrievance.findOne({
+        $or: [
+          ...(mongoose.Types.ObjectId.isValid(grievanceIdParam) &&
+          /^[0-9a-fA-F]{24}$/.test(grievanceIdParam)
+            ? [{ _id: grievanceIdParam }]
+            : []),
+          { externalComplaintId: grievanceIdParam },
+          { internalId: grievanceIdParam },
+        ],
+      });
+
+      if (!externalGrievance) {
         throw new ApiError({ status: 404, message: "Grievance not found." });
       }
 
-      const publicTimelineTypes: any[] = [
-        "COMPLAINT_REGISTERED",
-        "STATUS_CHANGE",
-        "RESOLVED",
-        "COMPLAINT_CLOSED",
-        "CITIZEN_FEEDBACK",
-      ];
-      const timeline = await TimelineService.getTimelineHistory(
-        grievance._id.toString(),
-        publicTimelineTypes,
-      );
+      // Attempt live sync if it has an external ID and isn't totally closed
+      if (
+        externalGrievance.externalComplaintId &&
+        externalGrievance.status !== "CLOSED"
+      ) {
+        try {
+          const result = await ExternalIntegrationService.fetchExternalStatus(
+            externalGrievance.departmentCode,
+            externalGrievance.externalComplaintId,
+          );
 
-      let maskedCitizenInfo = grievance.citizenInfo
-        ? JSON.parse(JSON.stringify(grievance.citizenInfo))
-        : null;
+          if (result && result.status && result.status !== "UNKNOWN") {
+            const latestStatus = result.status;
+            let changed = false;
 
-      if (maskedCitizenInfo) {
-        if (maskedCitizenInfo.mobile) {
-          const mob = maskedCitizenInfo.mobile;
-          maskedCitizenInfo.mobile =
-            mob.length > 4 ? "X".repeat(mob.length - 4) + mob.slice(-4) : mob;
-        }
-        if (maskedCitizenInfo.alternateMobile) {
-          const altMob = maskedCitizenInfo.alternateMobile;
-          maskedCitizenInfo.alternateMobile =
-            altMob.length > 4
-              ? "X".repeat(altMob.length - 4) + altMob.slice(-4)
-              : altMob;
+            if (latestStatus !== externalGrievance.status) {
+              const oldStatus = externalGrievance.status;
+              externalGrievance.status = latestStatus;
+              changed = true;
+
+              await TimelineService.logEvent({
+                grievanceId: externalGrievance._id as any,
+                type: "STATUS_CHANGE" as any,
+                actor: {
+                  name: "System Sync",
+                  role: "System",
+                },
+                metadata: {
+                  description: `External department updated status from ${oldStatus} to ${latestStatus}`,
+                },
+              });
+            }
+
+            if (result.details) {
+              externalGrievance.departmentPayload = {
+                ...externalGrievance.departmentPayload,
+                ...result.details,
+              };
+              externalGrievance.markModified("departmentPayload");
+              changed = true;
+            }
+
+            if (changed) {
+              await externalGrievance.save();
+            }
+          }
+        } catch (error) {
+          console.warn(
+            `[GrievanceController] Public live sync failed for ${externalGrievance.externalComplaintId}`,
+            error,
+          );
         }
       }
 
-      // Format response to strictly include required fields only
-      const responseData = {
-        grievanceId: grievance.grievanceId,
-        status: grievance.status,
-        service: grievance.classification?.service,
-        citizenInfo: maskedCitizenInfo,
-        assignedOfficer: grievance.assignedOfficer,
-        timeline,
+      const externalTimeline = await TimelineService.getTimelineHistory(
+        externalGrievance._id.toString(),
+        publicTimelineTypes,
+      );
+
+      const payload = externalGrievance.departmentPayload || {};
+      const externalCitizenName =
+        payload.name ||
+        payload.complainantName ||
+        payload.citizenName ||
+        payload.complainant?.name ||
+        payload.citizen?.name ||
+        undefined;
+
+      const maskedExternalCitizenInfo = {
+        ...(externalCitizenName ? { name: externalCitizenName } : {}),
+        mobile: maskPhoneNumber(externalGrievance.mobile),
+      };
+
+      const externalResponseData = {
+        grievanceId:
+          externalGrievance.internalId ||
+          externalGrievance.externalComplaintId ||
+          externalGrievance._id.toString(),
+        internalId: externalGrievance.internalId,
+        externalComplaintId: externalGrievance.externalComplaintId,
+        grievanceType: "EXTERNAL",
+        departmentCode: externalGrievance.departmentCode,
+        status: externalGrievance.status,
+        apiSyncStatus: externalGrievance.apiSyncStatus,
+        service: null,
+        citizenInfo: maskedExternalCitizenInfo,
+        assignedOfficer: null,
+        createdAt: externalGrievance.createdAt,
+        timeline: externalTimeline,
       };
 
       return new ApiResponse({
         res,
         status: 200,
-        data: responseData,
+        data: externalResponseData,
         message: "Grievance status retrieved successfully",
       });
     },
