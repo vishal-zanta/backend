@@ -5,7 +5,7 @@ import { ApiError } from '../../middlewares/errorHandler.js';
 import { AvayaService } from './avaya.service.js';
 import { Call } from '../call/call.model.js';
 import { Grievance } from '../grievance/grievance.model.js';
-import { buildLast10MobileFilter, extractLast10Digits, resolveCitizenByMobile } from '../citizen/citizenLookup.helper.js';
+import { buildScreenPop, extractLast10Digits, resolveCitizenByMobile } from '../citizen/citizenLookup.helper.js';
 import '../address/address.model.js';
 import { User } from '../users/user.model.js';
 import { TimelineService } from '../timeline/timeline.service.js';
@@ -128,14 +128,8 @@ export class AvayaController {
         cleanCalled || calledId
       );
 
-      const { citizen, citizenName } = await resolveCitizenByMobile(citizenPhoneRaw, {
-        populateAddress: true,
-      });
-      const recentGrievances = cleanCitizenNumber
-        ? await Grievance.find({ 'citizenInfo.mobile': buildLast10MobileFilter(cleanCitizenNumber) })
-            .select('grievanceId status priority classification createdAt')
-            .sort({ createdAt: -1 }).limit(5).lean()
-        : [];
+      const screenPop = await buildScreenPop(citizenPhoneRaw);
+      const { citizenName, recentGrievances } = screenPop;
 
       const callId = `CALL-${new Date().getFullYear()}-${Math.floor(10000 + Math.random() * 90000)}`;
       const callDoc = await Call.create({
@@ -155,7 +149,7 @@ export class AvayaController {
       const payload = {
         event: 'RINGING', callId: callDoc.callId, ucid: callDoc.ucid || cleanUcid || undefined, extension: extStr, callerId, calledId, timestamp: eventTime,
         citizenName,
-        screenPop: { callerMobile: cleanCitizenNumber || citizenPhoneRaw, isRegisteredCitizen: !!citizen, citizenName, citizen, recentGrievances }
+        screenPop
       };
       emitEvent('call:ringing', payload);
       return { success: true, message: 'RINGING event processed', data: payload };
@@ -948,10 +942,20 @@ export class AvayaController {
       }
     }
 
-    const activeCall = await Call.findOne({
+    const activeCallDoc = await Call.findOne({
       agent: user.id || user._id,
       ...AgentStatusService.getRecentActiveCallFilter(true)
     }).sort({ createdAt: -1 }).lean();
+
+    let activeCall: any = activeCallDoc;
+    if (activeCallDoc) {
+      const screenPop = await buildScreenPop(activeCallDoc.citizenMobile);
+      activeCall = {
+        ...activeCallDoc,
+        citizenName: screenPop.citizenName,
+        screenPop,
+      };
+    }
 
     const avayaState = String(avayaStatus?.state || avayaStatus?.data?.state || '').toUpperCase().trim();
     const isOnBreak = Boolean(user.isBreak || avayaStatus?.isBreak || avayaState === 'NOT_READY' || avayaState === 'BREAK');

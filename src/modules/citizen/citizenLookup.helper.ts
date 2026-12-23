@@ -115,3 +115,92 @@ export async function resolveCitizenNamesByMobiles(
 
   return nameMap;
 }
+
+/**
+ * Builds the standardized screenPop payload for socket events and /telephony/agent/status activeCall.
+ * Always matches Citizen and Grievance records using the last 10 digits of phoneRaw.
+ */
+export async function buildScreenPop(phoneRaw: unknown): Promise<{
+  callerMobile: string;
+  isRegisteredCitizen: boolean;
+  citizenName: string | null;
+  citizen: any | null;
+  recentGrievances: any[];
+}> {
+  const last10 = extractLast10Digits(phoneRaw);
+  const callerMobile = phoneRaw ? String(phoneRaw).trim() : last10;
+
+  if (!last10) {
+    return {
+      callerMobile,
+      isRegisteredCitizen: false,
+      citizenName: null,
+      citizen: null,
+      recentGrievances: [],
+    };
+  }
+
+  const mobileFilter = buildLast10MobileFilter(last10);
+
+  const [registeredCitizen, rawGrievances] = await Promise.all([
+    Citizen.findOne({ mobile: mobileFilter })
+      .sort({ updatedAt: -1 })
+      .populate('address.district')
+      .populate('address.block')
+      .populate('address.panchayat')
+      .populate('address.urbanPanchayat')
+      .populate('address.ward')
+      .populate('address.village')
+      .populate('address.thana')
+      .lean(),
+    Grievance.find({ 'citizenInfo.mobile': mobileFilter })
+      .select('grievanceId status priority classification citizenInfo.fullName citizenInfo.address createdAt')
+      .sort({ createdAt: -1 })
+      .limit(5)
+      .lean(),
+  ]);
+
+  let citizenName: string | null =
+    typeof registeredCitizen?.fullName === 'string' && registeredCitizen.fullName.trim()
+      ? registeredCitizen.fullName.trim()
+      : null;
+
+  if (!citizenName) {
+    for (const g of rawGrievances) {
+      const gName = (g as any)?.citizenInfo?.fullName;
+      if (typeof gName === 'string' && gName.trim()) {
+        citizenName = gName.trim();
+        break;
+      }
+    }
+  }
+
+  let effectiveCitizen: any | null = registeredCitizen ? { ...registeredCitizen } : null;
+  if (effectiveCitizen && !effectiveCitizen.fullName && citizenName) {
+    effectiveCitizen.fullName = citizenName;
+  } else if (!effectiveCitizen && citizenName) {
+    const latestGrievanceAddress = (rawGrievances[0] as any)?.citizenInfo?.address;
+    effectiveCitizen = {
+      fullName: citizenName,
+      mobile: last10,
+      ...(latestGrievanceAddress ? { address: latestGrievanceAddress } : {}),
+    };
+  }
+
+  const recentGrievances = rawGrievances.map((g: any) => ({
+    _id: g._id,
+    grievanceId: g.grievanceId,
+    status: g.status,
+    priority: g.priority,
+    classification: g.classification,
+    createdAt: g.createdAt,
+  }));
+
+  return {
+    callerMobile,
+    isRegisteredCitizen: !!registeredCitizen,
+    citizenName,
+    citizen: effectiveCitizen,
+    recentGrievances,
+  };
+}
