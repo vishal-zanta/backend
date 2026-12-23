@@ -55,6 +55,31 @@ export class PomService {
   }
 
   /**
+   * Fetch all incoming Avaya POM webhook logs associated with a grievance,
+   * ordered newest-first.
+   */
+  static async getWebhookLogsForGrievance(
+    grievanceObjectId?: unknown,
+    grievanceId?: string
+  ) {
+    const orConditions: Record<string, unknown>[] = [];
+    if (grievanceObjectId) {
+      orConditions.push({ grievance: grievanceObjectId });
+    }
+    if (grievanceId) {
+      orConditions.push({ grievanceId });
+    }
+    if (orConditions.length === 0) {
+      return [];
+    }
+
+    return PomWebhookLog.find({ $or: orConditions })
+      .select("callStatus dialerResponse createdAt")
+      .sort({ createdAt: -1 })
+      .lean();
+  }
+
+  /**
    * Push a resolved grievance's contact to Avaya POM Contact List.
    * Non-throwing: logs outcome to PomOutboundLog so grievance resolution is never blocked.
    */

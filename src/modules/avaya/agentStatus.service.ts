@@ -441,4 +441,34 @@ export class AgentStatusService {
       }
     }
   }
+
+  /**
+   * Clear an agent's active session and extension mapping in Redis and in-memory fallback on logout.
+   */
+  static async clearAgentSession(agentId: string, extension?: string): Promise<void> {
+    const trimmedId = String(agentId || "").trim();
+    const trimmedExt = String(extension || "").trim();
+
+    if (trimmedId) {
+      inMemoryFallback.delete(trimmedId);
+    }
+
+    const redis = getRedisClient();
+    if (redis && isRedisAvailable()) {
+      try {
+        const ops: Promise<unknown>[] = [];
+        if (trimmedId) {
+          ops.push(redis.sRem(ACTIVE_AGENTS_SET, trimmedId));
+          ops.push(redis.del(`${AGENT_PREFIX}${trimmedId}`));
+          ops.push(redis.del(`telephony:agent_to_ext:${trimmedId}`));
+        }
+        if (trimmedExt) {
+          ops.push(redis.del(`${EXT_TO_AGENT}${trimmedExt}`));
+        }
+        await Promise.all(ops);
+      } catch (err: any) {
+        console.warn(`[AgentStatusService] Redis clearAgentSession error: ${err.message}`);
+      }
+    }
+  }
 }

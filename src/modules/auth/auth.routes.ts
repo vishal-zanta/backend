@@ -6,6 +6,7 @@ import { authProtect } from '../../middlewares/authMiddleware.js';
 const router = Router();
 
 // Unified login for all user types
+router.get('/check-extension/:extension', AuthController.checkExtension);
 router.post('/login', AuthController.login);
 router.post('/forgot-password', AuthController.forgotPassword);
 

@@ -1473,13 +1473,17 @@ export class GrievanceController {
         "COMPLAINT_CLOSED",
         "CITIZEN_FEEDBACK",
       ];
-      const timeline = await TimelineService.getTimelineHistory(
-        id,
-        publicTimelineTypes,
-      );
+      const [timeline, pomWebhookLogs] = await Promise.all([
+        TimelineService.getTimelineHistory(id, publicTimelineTypes),
+        PomService.getWebhookLogsForGrievance(
+          grievance._id,
+          grievance.grievanceId,
+        ),
+      ]);
       const responseData = {
         ...grievance.toJSON(),
         timeline,
+        pomWebhookLogs,
       };
 
       return new ApiResponse({
@@ -4453,18 +4457,26 @@ export class GrievanceController {
         throw new ApiError({ status: 404, message: "Grievance not found." });
       }
 
-      const timeline = await TimelineService.getTimelineHistory(id);
-      const slaHours =
-        await GrievanceController.attachSlaToGrievance(grievance);
-      const fieldVisits = await FieldVisit.find({ grievance: id }).sort({
-        createdAt: -1,
-      });
+      const [timeline, slaHours, fieldVisits, pomWebhookLogs] = await Promise.all(
+        [
+          TimelineService.getTimelineHistory(id),
+          GrievanceController.attachSlaToGrievance(grievance),
+          FieldVisit.find({ grievance: id }).sort({
+            createdAt: -1,
+          }),
+          PomService.getWebhookLogsForGrievance(
+            grievance._id,
+            grievance.grievanceId,
+          ),
+        ],
+      );
 
       const responseData = {
         ...grievance.toJSON(),
         timeline,
         slaHours,
         fieldVisits,
+        pomWebhookLogs,
       };
 
       return new ApiResponse({
@@ -4546,19 +4558,26 @@ export class GrievanceController {
         });
       }
 
-      const timeline = await TimelineService.getTimelineHistory(id);
-      const fieldVisits = await FieldVisit.find({ grievance: id }).sort({
-        createdAt: -1,
-      });
-
-      const slaHours =
-        await GrievanceController.attachSlaToGrievance(grievance);
+      const [timeline, fieldVisits, slaHours, pomWebhookLogs] = await Promise.all(
+        [
+          TimelineService.getTimelineHistory(id),
+          FieldVisit.find({ grievance: id }).sort({
+            createdAt: -1,
+          }),
+          GrievanceController.attachSlaToGrievance(grievance),
+          PomService.getWebhookLogsForGrievance(
+            grievance._id,
+            grievance.grievanceId,
+          ),
+        ],
+      );
 
       const responseData = {
         ...grievance.toJSON(),
         timeline,
         fieldVisits,
         slaHours,
+        pomWebhookLogs,
       };
 
       return new ApiResponse({

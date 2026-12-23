@@ -12,10 +12,32 @@ import { CaptchaService } from '../captcha/captcha.service.js';
 import { OfficerTagging } from '../officerTagging/officerTagging.model.js';
 import { Shift } from '../shift/shift.model.js';
 import { AvayaService } from '../avaya/avaya.service.js';
+import { AgentStatusService } from '../avaya/agentStatus.service.js';
 import { ActivityService } from '../activity/activity.service.js';
+import {
+  checkExtensionAvailability,
+  handleCceExtensionOnLogin,
+} from './auth.service.js';
+import {
+  checkExtensionParamsSchema,
+  loginExtensionSchema,
+} from './auth.dto.js';
 export class AuthController {
+  static checkExtension = asyncHandler(async (req: Request, res: Response) => {
+    const { extension } = checkExtensionParamsSchema.parse(req.params);
+    const result = await checkExtensionAvailability(extension);
+
+    return new ApiResponse({
+      res,
+      status: 200,
+      data: result,
+      message: result.reason,
+    });
+  });
+
   static login = asyncHandler(async (req: Request, res: Response) => {
     const { email, loginId, password, token, captchaToken } = req.body;
+    const extension = loginExtensionSchema.parse(req.body.extension);
     const identifier = email || loginId;
 
     // TODO: 
@@ -33,23 +55,24 @@ export class AuthController {
           throw new ApiError({ status: 404, message: 'User not found' });
         }
 
+        const cceResult = await handleCceExtensionOnLogin(user, extension);
+
         user.password = password;
         user.lastLogin = new Date();
         await user.save();
 
-        if (user.cceConfig && user.cceConfig.agentId && user.cceConfig.extension) {
-          try {
-            await AvayaService.agentLogin(user.cceConfig.agentId, user.cceConfig.extension, user.cceConfig.password || "123456");
-            const webhookUrl = process.env.AVAYA_WEBHOOK_URL || "https://portal-backend.lumirex.tech/api/v1/telephony/webhook";
-            await AvayaService.monitorExtensions([user.cceConfig.extension], webhookUrl);
-          } catch (e) {
-            console.error("Avaya login or monitor failed:", e);
-          }
-        }
-
         const userData = PasswordHelper.createUserPayload(user, user.roles);
-        return new ApiResponse({ res, status: 200, data: userData, message: 'Password updated and login successful' });
+        return new ApiResponse({
+          res,
+          status: 200,
+          data: {
+            ...userData,
+            ...(cceResult.extension ? { extension: cceResult.extension, avayaConnected: cceResult.avayaConnected } : {}),
+          },
+          message: 'Password updated and login successful',
+        });
       } catch (error) {
+        if (error instanceof ApiError) throw error;
         throw new ApiError({ status: 400, message: 'Invalid or expired token' });
       }
     }
@@ -65,18 +88,10 @@ export class AuthController {
     }).populate('roles');
 
     if (user && await PasswordHelper.compare(password, user.password)) {
+      const cceResult = await handleCceExtensionOnLogin(user, extension);
+
       user.lastLogin = new Date();
       await user.save();
-      
-      if (user.cceConfig && user.cceConfig.agentId && user.cceConfig.extension) {
-        try {
-          await AvayaService.agentLogin(user.cceConfig.agentId, user.cceConfig.extension, user.cceConfig.password || "123456");
-          const webhookUrl = process.env.AVAYA_WEBHOOK_URL || "https://portal-backend.lumirex.tech/api/v1/telephony/webhook";
-          await AvayaService.monitorExtensions([user.cceConfig.extension], webhookUrl);
-        } catch (e) {
-          console.error("Avaya login or monitor failed:", e);
-        }
-      }
 
       const userData = PasswordHelper.createUserPayload(user, user.roles);
       
@@ -85,7 +100,8 @@ export class AuthController {
         status: 200, 
         data: {
           ...userData,
-          isPasswordResetMandatory: user.isPasswordResetMandatory
+          isPasswordResetMandatory: user.isPasswordResetMandatory,
+          ...(cceResult.extension ? { extension: cceResult.extension, avayaConnected: cceResult.avayaConnected } : {}),
         }, 
         message: 'Login successful' 
       });
@@ -199,18 +215,22 @@ export class AuthController {
     // We reuse the adminLogout logic to invalidate tokens issued before this time
     user.adminLogout = new Date();
     user.isBreak = false;
+
+    const extToLogout = user.cceConfig?.extension;
+    if (user.cceConfig && user.cceConfig.agentId && extToLogout) {
+      try {
+        await AvayaService.agentLogout(user.cceConfig.agentId, extToLogout);
+      } catch (e) {
+        console.error("Avaya logout failed:", e);
+      }
+      await AgentStatusService.clearAgentSession(user.cceConfig.agentId, extToLogout);
+      user.cceConfig.extension = undefined;
+    }
+
     await user.save();
 
     // Remove user activity from Redis
     await ActivityService.removeUserActivity(id);
-
-    if (user.cceConfig && user.cceConfig.agentId && user.cceConfig.extension) {
-      try {
-        await AvayaService.agentLogout(user.cceConfig.agentId, user.cceConfig.extension);
-      } catch (e) {
-        console.error("Avaya logout failed:", e);
-      }
-    }
 
     return new ApiResponse({
       res,
