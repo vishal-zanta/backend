@@ -5,7 +5,7 @@ import { ApiError } from '../../middlewares/errorHandler.js';
 import { AvayaService } from './avaya.service.js';
 import { Call } from '../call/call.model.js';
 import { Grievance } from '../grievance/grievance.model.js';
-import { Citizen } from '../citizen/citizen.model.js';
+import { buildLast10MobileFilter, extractLast10Digits, resolveCitizenByMobile } from '../citizen/citizenLookup.helper.js';
 import '../address/address.model.js';
 import { User } from '../users/user.model.js';
 import { TimelineService } from '../timeline/timeline.service.js';
@@ -111,15 +111,11 @@ export class AvayaController {
       AvayaController.emitSocketEvent(eventName, data, agent?._id?.toString(), extStr);
     };
 
-    // Helper to extract clean 10-digit mobile if present
-    const cleanNumber = (num: any) => {
-      if (!num) return '';
-      const digits = String(num).replace(/\D/g, '');
-      return digits.length >= 10 ? digits.slice(-10) : digits;
-    };
-
-    const cleanCaller = cleanNumber(callerId);
-    const cleanCalled = cleanNumber(calledId);
+    const cleanCaller = extractLast10Digits(callerId);
+    const cleanCalled = extractLast10Digits(calledId);
+    const isOutbound = String(callerId || '').trim() === extStr;
+    const citizenPhoneRaw = isOutbound ? (calledId || callerId) : (callerId || calledId);
+    const cleanCitizenNumber = extractLast10Digits(citizenPhoneRaw);
 
     // 1. RINGING / ALERTING / OFFERED
     if (normalizedEvent === 'RINGING' || normalizedEvent === 'ALERTING' || normalizedEvent === 'OFFERED') {
@@ -132,19 +128,11 @@ export class AvayaController {
         cleanCalled || calledId
       );
 
-      const citizen = cleanCaller
-        ? await Citizen.findOne({ mobile: cleanCaller })
-            .populate('address.district')
-            .populate('address.block')
-            .populate('address.panchayat')
-            .populate('address.urbanPanchayat')
-            .populate('address.ward')
-            .populate('address.village')
-            .populate('address.thana')
-            .lean()
-        : null;
-      const recentGrievances = cleanCaller
-        ? await Grievance.find({ 'citizenInfo.mobile': cleanCaller })
+      const { citizen, citizenName } = await resolveCitizenByMobile(citizenPhoneRaw, {
+        populateAddress: true,
+      });
+      const recentGrievances = cleanCitizenNumber
+        ? await Grievance.find({ 'citizenInfo.mobile': buildLast10MobileFilter(cleanCitizenNumber) })
             .select('grievanceId status priority classification createdAt')
             .sort({ createdAt: -1 }).limit(5).lean()
         : [];
@@ -154,8 +142,8 @@ export class AvayaController {
         callId,
         ...(cleanUcid ? { ucid: cleanUcid } : {}),
         agent: agent?._id,
-        callType: callerId === extStr ? 'Outbound' : 'Inbound',
-        citizenMobile: cleanCaller || callerId,
+        callType: isOutbound ? 'Outbound' : 'Inbound',
+        citizenMobile: cleanCitizenNumber || citizenPhoneRaw,
         complaintId: recentGrievances[0]?._id,
         complaintIdString: recentGrievances[0]?.grievanceId,
         status: 'Ringing',
@@ -166,7 +154,8 @@ export class AvayaController {
 
       const payload = {
         event: 'RINGING', callId: callDoc.callId, ucid: callDoc.ucid || cleanUcid || undefined, extension: extStr, callerId, calledId, timestamp: eventTime,
-        screenPop: { callerMobile: cleanCaller || callerId, isRegisteredCitizen: !!citizen, citizen, recentGrievances }
+        citizenName,
+        screenPop: { callerMobile: cleanCitizenNumber || citizenPhoneRaw, isRegisteredCitizen: !!citizen, citizenName, citizen, recentGrievances }
       };
       emitEvent('call:ringing', payload);
       return { success: true, message: 'RINGING event processed', data: payload };
@@ -208,7 +197,8 @@ export class AvayaController {
         await callDoc.save();
       }
 
-      const payload = { event: 'ANSWERED', callId: callDoc?.callId, ucid: callDoc?.ucid || cleanUcid || undefined, extension: extStr, callerId, calledId, timestamp: eventTime, agentStatus: 'In Call' };
+      const { citizenName } = await resolveCitizenByMobile(citizenPhoneRaw);
+      const payload = { event: 'ANSWERED', callId: callDoc?.callId, ucid: callDoc?.ucid || cleanUcid || undefined, extension: extStr, callerId, calledId, citizenName, timestamp: eventTime, agentStatus: 'In Call' };
       emitEvent('call:answered', payload);
       return { success: true, message: `${normalizedEvent} event processed as ANSWERED`, data: payload };
     }
@@ -1096,6 +1086,51 @@ export class AvayaController {
     if (!extension) throw new ApiError({ status: 400, message: 'CCE extension is not configured for this user' });
 
     const data = await AvayaService.getActiveCallDetails(extension);
+    const extStr = String(extension).trim();
+
+    if (data && typeof data === 'object') {
+      const target =
+        data.data && typeof data.data === 'object' && !Array.isArray(data.data)
+          ? data.data
+          : data;
+
+      const candidates = [
+        target.callerId,
+        target.calledId,
+        target.remoteNumber,
+        target.phoneNumber,
+        target.citizenMobile,
+        target.ani,
+        target.dnis,
+        target.callingNumber,
+        target.calledNumber,
+        target.otherParty,
+        target.partyNumber,
+      ];
+
+      let citizenPhoneRaw = candidates.find((val) => {
+        if (!val) return false;
+        const trimmed = String(val).trim();
+        return trimmed !== extStr && extractLast10Digits(trimmed).length >= 10;
+      });
+
+      if (!citizenPhoneRaw) {
+        const liveStatus = await AgentStatusService.getAgentStatusByExtension(extStr);
+        const fallbackCandidates = [liveStatus?.callerId, liveStatus?.calledId];
+        citizenPhoneRaw = fallbackCandidates.find((val) => {
+          if (!val) return false;
+          const trimmed = String(val).trim();
+          return trimmed !== extStr && extractLast10Digits(trimmed).length >= 10;
+        });
+      }
+
+      const { citizenName, citizen } = await resolveCitizenByMobile(citizenPhoneRaw);
+      target.citizenName = citizenName;
+      if (citizen) {
+        target.citizen = citizen;
+      }
+    }
+
     return new ApiResponse({ res, status: 200, data, message: 'Active call details fetched successfully' });
   });
 

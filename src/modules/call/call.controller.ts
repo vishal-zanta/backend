@@ -10,6 +10,7 @@ import { buildPagination } from '../../utils/helpers.js';
 import mongoose from 'mongoose';
 import moment from 'moment';
 import { cceScorecardQuerySchema } from './call.dto.js';
+import { extractLast10Digits, resolveCitizenNamesByMobiles } from '../citizen/citizenLookup.helper.js';
 
 export class CallController {
   
@@ -74,17 +75,33 @@ export class CallController {
     const calls = await Call.find(query)
       .populate('agent', 'name userCode')
       .populate('taggedBy', 'name userCode')
-      .populate('complaintId', 'grievanceId status')
+      .populate('complaintId', 'grievanceId status citizenInfo.fullName')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
       .lean();
 
+    const citizenNameMap = await resolveCitizenNamesByMobiles(
+      calls.map((c: any) => c.citizenMobile)
+    );
+
+    const enrichedCalls = calls.map((c: any) => {
+      const last10 = extractLast10Digits(c.citizenMobile);
+      const citizenName =
+        (last10 ? citizenNameMap.get(last10) : undefined) ||
+        c.complaintId?.citizenInfo?.fullName ||
+        null;
+      return {
+        ...c,
+        citizenName,
+      };
+    });
+
     return new ApiResponse({
       res,
       status: 200,
       data: {
-        docs: calls,
+        docs: enrichedCalls,
         pagination
       },
       message: 'Calls fetched successfully'
@@ -537,10 +554,14 @@ export class CallController {
     const fetchRecentCalls = async (limit: number) => {
       const recentDocs = await Call.find(agentFilter)
         .populate('agent', 'name userCode')
-        .populate('complaintId', 'grievanceId status')
+        .populate('complaintId', 'grievanceId status citizenInfo.fullName')
         .sort({ createdAt: -1 })
         .limit(limit)
         .lean();
+
+      const citizenNameMap = await resolveCitizenNamesByMobiles(
+        recentDocs.map((c: any) => c.citizenMobile)
+      );
 
       return recentDocs.map((c: any) => {
         let formattedDuration = c.duration || "0s";
@@ -564,12 +585,19 @@ export class CallController {
           (c.complaintId ? String(c.complaintId) : undefined);
 
         const status = c.complaintId?.status || c.status || "Completed";
+        const last10 = extractLast10Digits(c.citizenMobile);
+        const citizenName =
+          (last10 ? citizenNameMap.get(last10) : undefined) ||
+          c.complaintId?.citizenInfo?.fullName ||
+          null;
 
         return {
           id: c.callId,
           callId: c.callId,
           time,
           agent: c.agent?.name || "",
+          citizenMobile: c.citizenMobile || null,
+          citizenName,
           duration: formattedDuration,
           complaintId: complaintId || null,
           disposition: c.disposition || "Call ended",
