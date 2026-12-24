@@ -20,12 +20,14 @@ import {
 } from './auth.service.js';
 import {
   checkExtensionParamsSchema,
+  checkExtensionQuerySchema,
   loginExtensionSchema,
 } from './auth.dto.js';
 export class AuthController {
   static checkExtension = asyncHandler(async (req: Request, res: Response) => {
     const { extension } = checkExtensionParamsSchema.parse(req.params);
-    const result = await checkExtensionAvailability(extension);
+    const { cceId } = checkExtensionQuerySchema.parse(req.query);
+    const result = await checkExtensionAvailability(extension, cceId);
 
     return new ApiResponse({
       res,

@@ -305,13 +305,7 @@ function buildExternalStatusFilter(status: string): Record<string, any> | undefi
   const extStatusList = new Set<string>();
   for (const s of statusTokens) {
     extStatusList.add(s);
-    if (s === "OPEN") {
-      extStatusList.add("REGISTERED");
-      extStatusList.add("PENDING");
-      extStatusList.add("OPEN");
-      extStatusList.add("IN_PROGRESS");
-      extStatusList.add("INPROGRESS");
-    } else if (s === "RESOLVED" || s === "CLOSED") {
+    if (s === "RESOLVED" || s === "CLOSED") {
       extStatusList.add("RESOLVED");
       extStatusList.add("CLOSED");
     }

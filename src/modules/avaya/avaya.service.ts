@@ -147,6 +147,17 @@ export class AvayaService {
     return response.data;
   }
 
+  // 8b. Check live status of a specific Extension on Avaya PBX
+  static async getExtensionStatus(extension: string, options: { timeout?: number } = {}) {
+    const response = await axios.get(
+      `${AVAYA_BASE_URL}/extension/${encodeURIComponent(extension)}/status`,
+      {
+        timeout: options.timeout || 5000,
+      }
+    );
+    return response.data;
+  }
+
   // 9. Get Active Call Details
   static async getActiveCallDetails(extension: string) {
     const response = await axios.get(`${AVAYA_BASE_URL}/call/${extension}/details`);

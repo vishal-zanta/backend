@@ -18,6 +18,7 @@ export interface ExtensionAvailabilityResult {
   reason: string;
   inUseBy: {
     userId?: string;
+    cceId?: string;
     name?: string;
     userCode?: string;
     agentId?: string;
@@ -95,6 +96,7 @@ export async function checkExtensionAvailability(
           reason: `Extension ${trimmedExt} is already in use by ${mappedUser?.name || liveExtStatus.agentId}`,
           inUseBy: {
             userId: mappedUserId,
+            cceId: mappedUserId,
             name: mappedUser?.name,
             userCode: mappedUser?.userCode,
             agentId: liveExtStatus.agentId,
@@ -128,6 +130,7 @@ export async function checkExtensionAvailability(
         reason: `Extension ${trimmedExt} is already in use by ${otherUser.name}`,
         inUseBy: {
           userId: otherUserId,
+          cceId: otherUserId,
           name: otherUser.name,
           userCode: otherUser.userCode,
           agentId: otherUser.cceConfig?.agentId,
@@ -159,6 +162,7 @@ export async function checkExtensionAvailability(
             reason: `Extension ${trimmedExt} is already logged in on Avaya by ${otherUser.name}`,
             inUseBy: {
               userId: otherUserId,
+              cceId: otherUserId,
               name: otherUser.name,
               userCode: otherUser.userCode,
               agentId: otherUser.cceConfig.agentId,
@@ -173,6 +177,45 @@ export async function checkExtensionAvailability(
     }
   }
 
+  // 3. Check Avaya PBX directly for this extension
+  try {
+    const extStatus = await AvayaService.getExtensionStatus(trimmedExt, {
+      timeout: 3000,
+    });
+    if (extStatus?.inUse === true || extStatus?.isLoggedIn === true) {
+      const avayaAgentId = extStatus?.agentId ? String(extStatus.agentId).trim() : undefined;
+      const mappedUser = avayaAgentId
+        ? await User.findOne({
+            "cceConfig.agentId": avayaAgentId,
+            status: "ACTIVE",
+          })
+            .select("_id name userCode cceConfig")
+            .lean()
+        : null;
+
+      const mappedUserId = mappedUser?._id?.toString();
+      if (!mappedUserId || mappedUserId !== currentUserId) {
+        return {
+          extension: trimmedExt,
+          available: false,
+          inUse: true,
+          reason: `Extension ${trimmedExt} is already in use on Avaya by ${mappedUser?.name || avayaAgentId || "another agent"}`,
+          inUseBy: {
+            userId: mappedUserId,
+            cceId: mappedUserId,
+            name: mappedUser?.name,
+            userCode: mappedUser?.userCode,
+            agentId: avayaAgentId,
+            state: extStatus?.state || "LOGGED_IN",
+            source: "AVAYA",
+          },
+        };
+      }
+    }
+  } catch {
+    // Avaya bridge unreachable; rely on Redis/DB checks above
+  }
+
   return {
     extension: trimmedExt,
     available: true,
@@ -183,8 +226,42 @@ export async function checkExtensionAvailability(
 }
 
 /**
+ * Check whether an extension reported as in-use is actually occupied by the same CCE agent
+ * (for example, after an ungraceful disconnect without calling logout).
+ */
+async function isExtensionOccupiedBySameAgent(
+  agentId: string,
+  extension: string
+): Promise<boolean> {
+  try {
+    const avayaStatus = await AvayaService.getAgentStatus(agentId, {
+      timeout: 3000,
+    });
+    const avayaState = String(avayaStatus?.state || "").toUpperCase();
+    if (
+      avayaStatus?.isLoggedIn === true &&
+      avayaState !== "LOGGED_OUT" &&
+      avayaState !== "OFFLINE" &&
+      (!avayaStatus?.extension || String(avayaStatus.extension).trim() === extension)
+    ) {
+      return true;
+    }
+  } catch {
+    // Fall back to Redis extension-to-agent mapping if Avaya status lookup fails
+  }
+
+  const liveExtStatus = await AgentStatusService.getAgentStatusByExtension(extension);
+  return !!(
+    liveExtStatus &&
+    liveExtStatus.agentId === agentId &&
+    liveExtStatus.state !== "OFFLINE"
+  );
+}
+
+/**
  * Handle CCE extension assignment & Avaya login during CRM login.
  * - Blocks login (409) if the extension is already used by another active user/agent.
+ * - Allows login if the extension is already occupied by the same CCE agent.
  * - Allows CRM login if Avaya PBX/softphone is unavailable or unregistered.
  * - Persists the login extension onto user.cceConfig.extension (clearing stale offline holders).
  */
@@ -220,6 +297,9 @@ export async function handleCceExtensionOnLogin(
 
   let avayaConnected = false;
   let avayaMessage: string | undefined;
+  const webhookUrl =
+    process.env.AVAYA_WEBHOOK_URL ||
+    "https://portal-backend.lumirex.tech/api/v1/telephony/webhook";
 
   try {
     await AvayaService.agentLogin(
@@ -227,9 +307,6 @@ export async function handleCceExtensionOnLogin(
       effectiveExtension,
       user.cceConfig.password || "123456"
     );
-    const webhookUrl =
-      process.env.AVAYA_WEBHOOK_URL ||
-      "https://portal-backend.lumirex.tech/api/v1/telephony/webhook";
     await AvayaService.monitorExtensions([effectiveExtension], webhookUrl);
     avayaConnected = true;
   } catch (e: any) {
@@ -240,14 +317,28 @@ export async function handleCceExtensionOnLogin(
       "Avaya login or monitor failed";
 
     if (isExtensionInUseError(errMsg)) {
-      throw new ApiError({
-        status: StatusCodes.CONFLICT,
-        message: `Extension ${effectiveExtension} is already in use by another agent`,
-      });
-    }
+      const sameAgent = await isExtensionOccupiedBySameAgent(
+        user.cceConfig.agentId,
+        effectiveExtension
+      );
 
-    console.error("Avaya login or monitor failed (allowing CRM login):", errMsg);
-    avayaMessage = errMsg;
+      if (sameAgent) {
+        try {
+          await AvayaService.monitorExtensions([effectiveExtension], webhookUrl);
+        } catch {
+          // Monitor may already be active for this extension
+        }
+        avayaConnected = true;
+      } else {
+        throw new ApiError({
+          status: StatusCodes.CONFLICT,
+          message: `Extension ${effectiveExtension} is already in use by another agent`,
+        });
+      }
+    } else {
+      console.error("Avaya login or monitor failed (allowing CRM login):", errMsg);
+      avayaMessage = errMsg;
+    }
   }
 
   // Reassign extension cleanly by clearing it from any offline user who previously held it
