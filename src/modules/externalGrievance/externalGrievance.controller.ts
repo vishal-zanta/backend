@@ -63,14 +63,26 @@ export class ExternalGrievanceController {
       externalStatus = "PENDING";
     }
 
+    const finalMobile = extractedMobile || resolvedMobile;
+    let isRepeated = false;
+    if (finalMobile && departmentCode) {
+      const mobileClean = String(finalMobile).slice(-10);
+      const existingExternal = await ExternalGrievance.exists({
+        departmentCode,
+        mobile: mobileClean ? new RegExp(`${mobileClean}$`) : finalMobile,
+      });
+      isRepeated = Boolean(existingExternal);
+    }
+
     // 2. Save to our local database (either as SYNCED with external ID or PENDING for retry)
     const grievance = await ExternalGrievance.create({
       internalId,
       departmentCode,
-      mobile: extractedMobile || resolvedMobile,
+      mobile: finalMobile,
       externalComplaintId: externalComplaintId || undefined,
       departmentPayload,
       status: externalStatus,
+      isRepeated,
       apiSyncStatus,
       lastSyncAttempt: new Date(),
       syncAttempts: 1,

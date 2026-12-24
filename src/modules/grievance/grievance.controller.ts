@@ -1357,11 +1357,11 @@ export class GrievanceController {
         externalGrievances = await ExternalGrievance.find(extQuery).lean();
       }
       // Combine and mark type explicitly
-      const formattedInternal = internalGrievances.map((g) =>
-        Object.assign({}, g, { grievanceType: "INTERNAL" }),
+      const formattedInternal = internalGrievances.map((g: any) =>
+        Object.assign({}, g, { grievanceType: "INTERNAL", isRepeated: Boolean(g.isRepeated) }),
       );
-      const formattedExternal = externalGrievances.map((g) =>
-        Object.assign({}, g, { grievanceType: "EXTERNAL" }),
+      const formattedExternal = externalGrievances.map((g: any) =>
+        Object.assign({}, g, { grievanceType: "EXTERNAL", isRepeated: Boolean(g.isRepeated) }),
       );
 
       const allGrievances = [...formattedInternal, ...formattedExternal].sort(
@@ -2982,6 +2982,7 @@ export class GrievanceController {
         const formattedInternal = rawInternalDocs.map((g: any) => ({
           ...g,
           grievanceType: "INTERNAL",
+          isRepeated: Boolean(g.isRepeated),
         }));
         const withSla =
           formattedInternal.length > 0
@@ -2994,7 +2995,7 @@ export class GrievanceController {
         const externalMap = new Map<string, any>(
           rawExternalDocs.map((ext: any) => [
             ext._id.toString(),
-            { ...ext, grievanceType: "EXTERNAL" },
+            { ...ext, grievanceType: "EXTERNAL", isRepeated: Boolean(ext.isRepeated) },
           ]),
         );
 
@@ -3851,6 +3852,13 @@ export class GrievanceController {
 
     await grievance.save();
 
+    GrievanceService.sendStageSms(
+      grievance.citizenInfo?.mobile || citizen.mobile,
+      grievance.grievanceId,
+      "REOPENED",
+      "Grievance Controller",
+    );
+
     // Log to timeline (Status change)
     await TimelineService.logEvent({
       grievanceId: grievance._id as any,
@@ -3987,6 +3995,15 @@ export class GrievanceController {
           },
           metadata: timelineTemplates.RESOLUTION_PHOTO(addedPhotos, lat, lng),
         });
+      }
+
+      if (oldGrievance.status !== grievance.status) {
+        GrievanceService.sendStageSms(
+          grievance.citizenInfo?.mobile,
+          grievance.grievanceId,
+          grievance.status,
+          "Grievance Controller",
+        );
       }
 
       if (oldGrievance.status !== grievance.status && req.user) {
@@ -4224,6 +4241,15 @@ export class GrievanceController {
       if (status === "RESOLVED" && oldGrievance.status !== "RESOLVED") {
         PomService.saveContactToList(grievance).catch((e) =>
           console.error("[POM] Contact upload error:", e),
+        );
+      }
+
+      if (oldGrievance.status !== status) {
+        GrievanceService.sendStageSms(
+          grievance.citizenInfo?.mobile,
+          grievance.grievanceId,
+          status,
+          "Grievance Controller",
         );
       }
 
@@ -4701,6 +4727,7 @@ export class GrievanceController {
           grievanceId: grievance.grievanceId,
           grievanceType: "INTERNAL",
           status: grievance.status,
+          isRepeated: Boolean(grievance.isRepeated),
           service: grievance.classification?.service,
           citizenInfo: maskedCitizenInfo,
           assignedOfficer: grievance.assignedOfficer,
@@ -4814,6 +4841,7 @@ export class GrievanceController {
         grievanceType: "EXTERNAL",
         departmentCode: externalGrievance.departmentCode,
         status: externalGrievance.status,
+        isRepeated: Boolean(externalGrievance.isRepeated),
         apiSyncStatus: externalGrievance.apiSyncStatus,
         service: null,
         citizenInfo: maskedExternalCitizenInfo,
@@ -4866,8 +4894,8 @@ export class GrievanceController {
 
       // Combine and sort (newest first)
       const combinedGrievances = [
-        ...internalGrievances,
-        ...externalGrievances,
+        ...internalGrievances.map((g: any) => ({ ...g, isRepeated: Boolean(g.isRepeated) })),
+        ...externalGrievances.map((g: any) => ({ ...g, isRepeated: Boolean(g.isRepeated) })),
       ].sort((a: any, b: any) => {
         return (
           new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()

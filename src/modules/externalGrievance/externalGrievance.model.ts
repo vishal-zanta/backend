@@ -6,6 +6,7 @@ export interface IExternalGrievance extends Document {
   externalComplaintId?: string;  // The ID returned by the external department's API (can be empty before sync)
   mobile: string;                // Primary search key for citizens
   status: string;                // Mapped status (e.g., "OPEN", "RESOLVED")
+  isRepeated?: boolean;
   
   // The magic field: Stores the exact JSON payload expected by/received from the department
   departmentPayload: Record<string, any>; 
@@ -28,6 +29,7 @@ const externalGrievanceSchema = new Schema<IExternalGrievance>({
   externalComplaintId: { type: String, index: true }, // Not required initially, populated after sync
   mobile: { type: String, required: true, index: true },
   status: { type: String, required: true, default: "OPEN", index: true },
+  isRepeated: { type: Boolean, default: false },
   createdBy: { type: Schema.Types.ObjectId, ref: 'User', index: true },
   
   // 2. SCHEMALESS PAYLOAD (Stores direct values, no ObjectId references)

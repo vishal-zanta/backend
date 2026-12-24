@@ -116,6 +116,7 @@ export interface IGrievance extends Document {
   escalationLevel?: number;
   geotaggedImages?: IGeotaggedImage[];
   slaWarningSent?: boolean;
+  isRepeated?: boolean;
 
   rating?: number;
   feedbackText?: string;
@@ -317,6 +318,10 @@ const GrievanceSchema = new Schema<IGrievance>(
       default: 0,
     },
     slaWarningSent: {
+      type: Boolean,
+      default: false,
+    },
+    isRepeated: {
       type: Boolean,
       default: false,
     },

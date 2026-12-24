@@ -223,8 +223,18 @@ export class ThirdPartyGrievanceController {
       }
     }
 
+    const previousStatus = oldGrievance.status;
     oldGrievance.status = status;
     await oldGrievance.save();
+
+    if (previousStatus !== status) {
+      GrievanceService.sendStageSms(
+        oldGrievance.citizenInfo?.mobile,
+        oldGrievance.grievanceId,
+        status,
+        "ThirdPartyGrievance",
+      );
+    }
 
     if (status === "RESOLVED") {
       await TimelineService.logEvent({

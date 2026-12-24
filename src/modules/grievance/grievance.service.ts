@@ -230,6 +230,12 @@ export class GrievanceService {
 
     const isCreatedByCitizen = !createdBy && !sourceApiKey;
 
+    const isRepeated = await GrievanceService.checkIsRepeatedGrievance(
+      citizen?._id,
+      finalCitizenInfo.mobile,
+      classification
+    );
+
     const payloadToCreate: any = {
       citizenInfo: finalCitizenInfo,
       classification,
@@ -240,6 +246,7 @@ export class GrievanceService {
       location,
       address,
       status: isCreatedByCitizen ? "PENDING" : "OPEN",
+      isRepeated,
       createdBy,
       sourceApiKey,
       channel
@@ -330,8 +337,8 @@ export class GrievanceService {
     NotificationService.notifyNewComplaint(newGrievance._id, newGrievance.grievanceId).catch(e => console.error(e));
 
     // Send Grievance Registration SMS to Citizen
-    if (finalCitizenInfo?.phone) {
-      SmsService.sendGrievanceRegistered(finalCitizenInfo.phone, newGrievance.grievanceId).catch(e =>
+    if (finalCitizenInfo?.mobile) {
+      SmsService.sendGrievanceRegistered(finalCitizenInfo.mobile, newGrievance.grievanceId).catch(e =>
         console.error("[Grievance Service] SMS error for citizen registration:", e?.message)
       );
     }
@@ -369,8 +376,8 @@ export class GrievanceService {
         ).catch(e => console.error(e));
 
         // Send Grievance Assignment SMS to Citizen
-        if (finalCitizenInfo?.phone) {
-          SmsService.sendGrievanceAssigned(finalCitizenInfo.phone, newGrievance.grievanceId).catch(e =>
+        if (finalCitizenInfo?.mobile) {
+          SmsService.sendGrievanceAssigned(finalCitizenInfo.mobile, newGrievance.grievanceId).catch(e =>
             console.error("[Grievance Service] SMS error for citizen assign:", e?.message)
           );
         }
@@ -591,5 +598,64 @@ export class GrievanceService {
       grievance: updatedGrievance,
       autoAssigned: Boolean(assignedOfficerId),
     };
+  }
+
+  /**
+   * Checks whether the citizen has already submitted a grievance for the same service or department.
+   */
+  private static async checkIsRepeatedGrievance(
+    citizenId: any,
+    mobile: string | undefined,
+    classification: any
+  ): Promise<boolean> {
+    const citizenConditions: any[] = [];
+    if (citizenId) {
+      citizenConditions.push({ citizen: citizenId });
+    }
+    if (mobile) {
+      const mobileClean = String(mobile).slice(-10);
+      citizenConditions.push({
+        "citizenInfo.mobile": mobileClean ? new RegExp(`${mobileClean}$`) : mobile,
+      });
+    }
+
+    const classificationConditions: any[] = [];
+    if (classification?.service) {
+      classificationConditions.push({ "classification.service": classification.service });
+    }
+    if (classification?.department) {
+      classificationConditions.push({ "classification.department": classification.department });
+    }
+
+    if (citizenConditions.length === 0 || classificationConditions.length === 0) {
+      return false;
+    }
+
+    const existing = await Grievance.exists({
+      $and: [{ $or: citizenConditions }, { $or: classificationConditions }],
+    });
+    return Boolean(existing);
+  }
+
+  /**
+   * Enqueues citizen SMS for grievance stage transitions (REOPENED / CLOSED).
+   */
+  static sendStageSms(
+    mobile: string | undefined,
+    grievanceId: string | undefined,
+    status: string | undefined,
+    context = "Grievance"
+  ) {
+    if (!mobile || !grievanceId) return;
+
+    if (status === "CLOSED") {
+      SmsService.sendGrievanceClosure(mobile, grievanceId).catch((e) =>
+        console.error(`[${context}] SMS error for citizen closure:`, e?.message)
+      );
+    } else if (status === "REOPENED") {
+      SmsService.sendGrievanceReopened(mobile, grievanceId).catch((e) =>
+        console.error(`[${context}] SMS error for citizen reopen:`, e?.message)
+      );
+    }
   }
 }
