@@ -36,6 +36,7 @@ import checkRoutes from "../checks/check.routes.js";
 import operationalDashboardRoutes from "../operationalDashboard/operationalDashboard.routes.js";
 import pomRoutes from "../pom/pom.routes.js";
 import taskRoutes from "../tasks/task.routes.js";
+import supportChatKnowledgeRoutes from "../supportChat/supportChatKnowledge.routes.js";
 const router = Router();
 
 router.use("/", healthRoutes);
@@ -75,5 +76,6 @@ router.use("/calls", callRoutes);
 router.use("/operational-dashboard", operationalDashboardRoutes);
 router.use("/pom", pomRoutes);
 router.use("/tasks", taskRoutes);
+router.use("/support-chat/admin/knowledge", supportChatKnowledgeRoutes);
 
 export default router;

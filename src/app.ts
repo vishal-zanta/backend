@@ -25,6 +25,9 @@ import { initSmsWorkers } from "./modules/sms/sms.worker.js";
 import { initTelephonyWorker } from "./modules/avaya/telephony.worker.js";
 import { startTelephonyIngestion } from "./modules/avaya/telephony.ingest.js";
 import { initPomWorker } from "./modules/pom/pom.worker.js";
+import supportChatRoutes from "./modules/supportChat/supportChat.routes.js";
+import { initSupportChatWorker } from "./modules/supportChat/supportChat.worker.js";
+import { supportChatSse } from "./modules/supportChat/supportChat.sse.js";
 
 // Cronjobs
 import { initCronJobs } from "./cronjobs/escalation.cron.js";
@@ -121,6 +124,10 @@ startTelephonyIngestion();
 // Initialize BullMQ POM Webhook Worker
 initPomWorker();
 
+// Initialize Support Chat SSE Pub/Sub & BullMQ Worker
+supportChatSse.init();
+initSupportChatWorker();
+
 // Initialize Cron Jobs
 initCronJobs();
 
@@ -135,6 +142,7 @@ import { AvayaController } from "./modules/avaya/avaya.controller.js";
 app.post("/webhook", AvayaController.handleWebhook);
 
 // Routes
+app.use("/api/chat", supportChatRoutes);
 app.use("/api/v1", indexRoutes);
 
 /**
