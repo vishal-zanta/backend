@@ -222,12 +222,30 @@ export const grievanceSchema = z.object({
 export const createGrievanceSchema = grievanceSchema;
 export const createGrievanceByAgentSchema = createGrievanceSchema;
 
-export const submitFeedbackSchema = z.object({
-  rating: z.coerce.number({ message: "A valid star rating between 1 and 5 is required." })
-    .min(1, "A valid star rating between 1 and 5 is required.")
-    .max(5, "A valid star rating between 1 and 5 is required."),
-  feedbackText: optionalText,
-});
+const starRatingSchema = z.coerce
+  .number({ message: "A valid star rating between 1 and 5 is required." })
+  .min(1, "A valid star rating between 1 and 5 is required.")
+  .max(5, "A valid star rating between 1 and 5 is required.");
+
+export const submitFeedbackSchema = z
+  .object({
+    easeOfRegistering: starRatingSchema.optional(),
+    portalUserFriendliness: starRatingSchema.optional(),
+    processingTime: starRatingSchema.optional(),
+    communicationAndUpdates: starRatingSchema.optional(),
+    actionTakenForResolution: starRatingSchema.optional(),
+    overallSatisfaction: starRatingSchema.optional(),
+    rating: starRatingSchema.optional(),
+    feedbackText: optionalText,
+  })
+  .refine(
+    (data) =>
+      data.overallSatisfaction !== undefined || data.rating !== undefined,
+    {
+      message: "Overall satisfaction rating (1 to 5) is required.",
+      path: ["overallSatisfaction"],
+    },
+  );
 
 export const reopenGrievanceSchema = z.object({
   reOpenReason: requiredText("Reason for reopening is strictly mandatory and cannot be empty spaces."),

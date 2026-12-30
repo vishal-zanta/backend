@@ -20,6 +20,7 @@ import { TimelineService } from "../timeline/timeline.service.js";
 import { Timeline } from "../timeline/timeline.model.js";
 import { timelineTemplates } from "../timeline/timeline.template.js";
 import { GrievanceAnalyticLog } from "./grievanceAnalyticLog.model.js";
+import { GrievanceRating } from "./grievanceRating.model.js";
 import { ComplaintSource } from "../complaintSource/complaintSource.model.js";
 import moment from "moment";
 import {
@@ -1478,17 +1479,19 @@ export class GrievanceController {
         "COMPLAINT_CLOSED",
         "CITIZEN_FEEDBACK",
       ];
-      const [timeline, pomWebhookLogs] = await Promise.all([
+      const [timeline, pomWebhookLogs, detailedRating] = await Promise.all([
         TimelineService.getTimelineHistory(id, publicTimelineTypes),
         PomService.getWebhookLogsForGrievance(
           grievance._id,
           grievance.grievanceId,
         ),
+        GrievanceRating.findOne({ grievance: grievance._id }).lean(),
       ]);
       const responseData = {
         ...grievance.toJSON(),
         timeline,
         pomWebhookLogs,
+        detailedRating,
       };
 
       return new ApiResponse({
@@ -3070,7 +3073,7 @@ export class GrievanceController {
               $match: {
                 assignedOfficer: officerObjId,
                 status: { $in: ["RESOLVED", "CLOSED"] },
-                updatedAt: { $gte: startDate, $lte: endDate },
+                createdAt: { $gte: startDate, $lte: endDate },
               },
             },
             {
@@ -3314,6 +3317,21 @@ export class GrievanceController {
         assignedOfficer: officerId,
       };
 
+      if (
+        req.query.fromDate ||
+        req.query.toDate ||
+        req.query.startDate ||
+        req.query.endDate ||
+        req.query.filter ||
+        req.query.period
+      ) {
+        const { currentStart, currentEnd, filterName } =
+          resolveDashboardDateRange(req.query);
+        if (filterName !== "lifetime") {
+          query.createdAt = { $gte: currentStart, $lte: currentEnd };
+        }
+      }
+
       if (department) {
         query["classification.department"] = {
           $in: department.split(","),
@@ -3413,21 +3431,101 @@ export class GrievanceController {
   );
 
   /**
+   * Persist grievance feedback & detailed ratings, mapping overallSatisfaction to Grievance.rating
+   */
+  private static async persistGrievanceFeedback(params: {
+    grievance: any;
+    body: unknown;
+    actor: { id: any; name: string; role: string };
+  }) {
+    const validation = submitFeedbackSchema.safeParse(params.body);
+    if (!validation.success) {
+      throw new ApiError({
+        status: 400,
+        message: validation.error.issues
+          .map((e: any) => `${e.path.join(".")}: ${e.message}`)
+          .join(", "),
+      });
+    }
+
+    const {
+      easeOfRegistering,
+      portalUserFriendliness,
+      processingTime,
+      communicationAndUpdates,
+      actionTakenForResolution,
+      overallSatisfaction,
+      rating,
+      feedbackText,
+    } = validation.data;
+
+    const effectiveOverallRating = (overallSatisfaction ?? rating)!;
+    const { grievance, actor } = params;
+
+    if (grievance.status !== "RESOLVED" && grievance.status !== "CLOSED") {
+      throw new ApiError({
+        status: 400,
+        message:
+          "Feedback can only be submitted for RESOLVED or CLOSED grievances.",
+      });
+    }
+
+    if (grievance.rating) {
+      throw new ApiError({
+        status: 400,
+        message:
+          "Feedback has already been submitted for this grievance and cannot be changed.",
+      });
+    }
+
+    grievance.rating = effectiveOverallRating;
+    grievance.feedbackText = feedbackText;
+    await grievance.save();
+
+    const grievanceRating = await GrievanceRating.findOneAndUpdate(
+      { grievance: grievance._id },
+      {
+        grievance: grievance._id,
+        citizen: grievance.citizen,
+        submittedBy: {
+          id: actor.id,
+          role: actor.role,
+          name: actor.name,
+        },
+        easeOfRegistering,
+        portalUserFriendliness,
+        processingTime,
+        communicationAndUpdates,
+        actionTakenForResolution,
+        overallSatisfaction: effectiveOverallRating,
+        feedbackText,
+      },
+      { upsert: true, new: true, runValidators: true },
+    );
+
+    await TimelineService.logEvent({
+      grievanceId: grievance._id as any,
+      type: "CITIZEN_FEEDBACK",
+      actor: {
+        id: actor.id,
+        name: actor.name,
+        role: actor.role,
+      },
+      metadata: timelineTemplates.CITIZEN_FEEDBACK(
+        effectiveOverallRating,
+        feedbackText || "",
+      ),
+    });
+
+    return { grievance, grievanceRating };
+  }
+
+  /**
    * Submit feedback and star rating on behalf of a citizen by an Agent/CCE
    */
   static submitFeedbackByAgent = asyncHandler(
     async (req: Request, res: Response) => {
       const { id } = req.params;
-      const validation = submitFeedbackSchema.safeParse(req.body);
-      if (!validation.success) {
-        throw new ApiError({
-          status: 400,
-          message: validation.error.issues
-            .map((e: any) => `${e.path.join(".")}: ${e.message}`)
-            .join(", "),
-        });
-      }
-      const { rating, feedbackText } = validation.data;
       const user = req.user;
 
       if (!user) {
@@ -3443,45 +3541,24 @@ export class GrievanceController {
         throw new ApiError({ status: 404, message: "Grievance not found." });
       }
 
-      if (grievance.status !== "RESOLVED" && grievance.status !== "CLOSED") {
-        throw new ApiError({
-          status: 400,
-          message:
-            "Feedback can only be submitted for RESOLVED or CLOSED grievances.",
+      const { grievance: updatedGrievance, grievanceRating } =
+        await GrievanceController.persistGrievanceFeedback({
+          grievance,
+          body: req.body,
+          actor: {
+            id: user.id as any,
+            name: user.name || "System",
+            role: user.roles?.[0]?.level || "AGENT",
+          },
         });
-      }
-
-      if (grievance.rating) {
-        throw new ApiError({
-          status: 400,
-          message:
-            "Feedback has already been submitted for this grievance and cannot be changed.",
-        });
-      }
-
-      grievance.rating = rating;
-      grievance.feedbackText = feedbackText;
-
-      await grievance.save();
-
-      await TimelineService.logEvent({
-        grievanceId: grievance._id as any,
-        type: "CITIZEN_FEEDBACK",
-        actor: {
-          id: user.id as any,
-          name: user.name || "System",
-          role: user.roles?.[0]?.level || "AGENT",
-        },
-        metadata: timelineTemplates.CITIZEN_FEEDBACK(
-          rating,
-          feedbackText || "",
-        ),
-      });
 
       return new ApiResponse({
         res,
         status: 200,
-        data: grievance,
+        data: {
+          ...updatedGrievance.toObject(),
+          detailedRating: grievanceRating,
+        },
         message: "Feedback submitted successfully on behalf of citizen.",
       });
     },
@@ -3492,16 +3569,6 @@ export class GrievanceController {
    */
   static submitFeedback = asyncHandler(async (req: Request, res: Response) => {
     const { id } = req.params;
-    const validation = submitFeedbackSchema.safeParse(req.body);
-    if (!validation.success) {
-      throw new ApiError({
-        status: 400,
-        message: validation.error.issues
-          .map((e: any) => `${e.path.join(".")}: ${e.message}`)
-          .join(", "),
-      });
-    }
-    const { rating, feedbackText } = validation.data;
     const citizen = req.citizen;
 
     if (!citizen) {
@@ -3525,44 +3592,24 @@ export class GrievanceController {
       });
     }
 
-    // Validate Status (Feedback is only for resolved/closed tickets)
-    if (grievance.status !== "RESOLVED" && grievance.status !== "CLOSED") {
-      throw new ApiError({
-        status: 400,
-        message:
-          "Feedback can only be submitted for RESOLVED or CLOSED grievances.",
+    const { grievance: updatedGrievance, grievanceRating } =
+      await GrievanceController.persistGrievanceFeedback({
+        grievance,
+        body: req.body,
+        actor: {
+          id: citizen._id as any,
+          name: citizen.fullName || "Citizen",
+          role: "CITIZEN",
+        },
       });
-    }
-
-    // Prevent overriding existing feedback (immutable)
-    if (grievance.rating) {
-      throw new ApiError({
-        status: 400,
-        message:
-          "Feedback has already been submitted for this grievance and cannot be changed.",
-      });
-    }
-
-    grievance.rating = rating;
-    grievance.feedbackText = feedbackText;
-
-    await grievance.save();
-
-    await TimelineService.logEvent({
-      grievanceId: grievance._id as any,
-      type: "CITIZEN_FEEDBACK",
-      actor: {
-        id: citizen._id as any,
-        name: citizen.fullName || "Citizen",
-        role: "CITIZEN",
-      },
-      metadata: timelineTemplates.CITIZEN_FEEDBACK(rating, feedbackText || ""),
-    });
 
     return new ApiResponse({
       res,
       status: 200,
-      data: grievance,
+      data: {
+        ...updatedGrievance.toObject(),
+        detailedRating: grievanceRating,
+      },
       message: "Feedback submitted successfully. Thank you!",
     });
   });
@@ -4214,6 +4261,7 @@ export class GrievanceController {
         ).catch((e) => console.error(e));
         updatePayload.feedbackText = "";
         updatePayload.rating = null;
+        await GrievanceRating.deleteOne({ grievance: id });
       }
 
       if (status === "RESOLVED" && oldGrievance.status !== "RESOLVED") {
@@ -4498,8 +4546,8 @@ export class GrievanceController {
         throw new ApiError({ status: 404, message: "Grievance not found." });
       }
 
-      const [timeline, slaHours, fieldVisits, pomWebhookLogs] = await Promise.all(
-        [
+      const [timeline, slaHours, fieldVisits, pomWebhookLogs, detailedRating] =
+        await Promise.all([
           TimelineService.getTimelineHistory(id),
           GrievanceController.attachSlaToGrievance(grievance),
           FieldVisit.find({ grievance: id }).sort({
@@ -4509,8 +4557,8 @@ export class GrievanceController {
             grievance._id,
             grievance.grievanceId,
           ),
-        ],
-      );
+          GrievanceRating.findOne({ grievance: grievance._id }).lean(),
+        ]);
 
       const responseData = {
         ...grievance.toJSON(),
@@ -4518,6 +4566,7 @@ export class GrievanceController {
         slaHours,
         fieldVisits,
         pomWebhookLogs,
+        detailedRating,
       };
 
       return new ApiResponse({
@@ -4599,8 +4648,8 @@ export class GrievanceController {
         });
       }
 
-      const [timeline, fieldVisits, slaHours, pomWebhookLogs] = await Promise.all(
-        [
+      const [timeline, fieldVisits, slaHours, pomWebhookLogs, detailedRating] =
+        await Promise.all([
           TimelineService.getTimelineHistory(id),
           FieldVisit.find({ grievance: id }).sort({
             createdAt: -1,
@@ -4610,8 +4659,8 @@ export class GrievanceController {
             grievance._id,
             grievance.grievanceId,
           ),
-        ],
-      );
+          GrievanceRating.findOne({ grievance: grievance._id }).lean(),
+        ]);
 
       const responseData = {
         ...grievance.toJSON(),
@@ -4619,6 +4668,7 @@ export class GrievanceController {
         fieldVisits,
         slaHours,
         pomWebhookLogs,
+        detailedRating,
       };
 
       return new ApiResponse({

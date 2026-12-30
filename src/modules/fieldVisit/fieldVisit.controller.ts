@@ -7,6 +7,7 @@ import { ApiError } from '../../middlewares/errorHandler.js';
 import { TimelineService } from '../timeline/timeline.service.js';
 import { timelineTemplates } from '../timeline/timeline.template.js';
 import { User } from '../users/user.model.js';
+import { resolveDashboardDateRange } from '../grievance/grievance.controller.js';
 import ApiResponse from '../../utils/apiResponse.js';
 import moment from 'moment';
 
@@ -72,11 +73,25 @@ export class FieldVisitController {
     const officerId = req.user?.id;
     if (!officerId) throw new ApiError({ status: 401, message: 'Unauthorized' });
 
-    const { search, schedule,status, page = 1, limit = 10 } = req.query;
+    const { search, schedule, status, page = 1, limit = 10, fromDate, toDate, startDate, endDate, filter, period } = req.query;
 
     const matchQuery: any = {};
     if (search && typeof search === 'string') {
       matchQuery.visitId = new RegExp(search, 'i');
+    }
+
+    if (fromDate || toDate || startDate || endDate || filter || period) {
+      const { currentStart, currentEnd, filterName } = resolveDashboardDateRange({
+        fromDate,
+        toDate,
+        startDate,
+        endDate,
+        filter,
+        period,
+      });
+      if (filterName !== 'lifetime') {
+        matchQuery.createdAt = { $gte: currentStart, $lte: currentEnd };
+      }
     }
 
     if (schedule && typeof schedule === 'string') {
