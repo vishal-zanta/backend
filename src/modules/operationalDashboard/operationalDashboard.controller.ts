@@ -21,6 +21,7 @@ import {
   performanceDashboardQuerySchema,
   resolveOperationalDateRange,
   resolvePeakHoursWindow,
+  serviceWiseCountQuerySchema,
   slaPerformanceQuerySchema,
 } from "./operationalDashboard.dto.js";
 import { PerformanceDashboardService } from "./performanceDashboard.service.js";
@@ -2053,6 +2054,90 @@ export class OperationalDashboardController {
         status: 200,
         data,
         message: "Performance dashboard analytics fetched successfully",
+      });
+    },
+  );
+
+  /**
+   * Get service-wise grievance count for the Operational Dashboard
+   * with date filter (today, weekly, monthly, custom) and single-select district filter.
+   */
+  static getServiceWiseCount = asyncHandler(
+    async (req: Request, res: Response) => {
+      const validatedQuery = parseValidatedQuery(
+        serviceWiseCountQuerySchema,
+        req.query,
+      );
+
+      const { currentStart, currentEnd, filterName } =
+        resolveOperationalDateRange(validatedQuery);
+
+      const match: Record<string, unknown> = {
+        createdAt: { $gte: currentStart, $lte: currentEnd },
+      };
+
+      if (
+        validatedQuery.district &&
+        validatedQuery.district.toLowerCase() !== "all"
+      ) {
+        match["location.district"] = new mongoose.Types.ObjectId(
+          validatedQuery.district,
+        );
+      }
+
+      const services = await Grievance.aggregate([
+        { $match: match },
+        {
+          $group: {
+            _id: "$classification.service",
+            count: { $sum: 1 },
+          },
+        },
+        {
+          $lookup: {
+            from: "services",
+            localField: "_id",
+            foreignField: "_id",
+            as: "serviceDetails",
+          },
+        },
+        {
+          $unwind: {
+            path: "$serviceDetails",
+            preserveNullAndEmptyArrays: true,
+          },
+        },
+        {
+          $project: {
+            _id: 1,
+            serviceId: "$_id",
+            name: { $ifNull: ["$serviceDetails.title", "Unknown"] },
+            titleHindi: "$serviceDetails.titleHindi",
+            count: 1,
+          },
+        },
+        { $sort: { count: -1, name: 1 } },
+      ]);
+
+      const totalCount = services.reduce(
+        (acc: number, item: any) => acc + (item.count || 0),
+        0,
+      );
+
+      return new ApiResponse({
+        res,
+        status: 200,
+        data: {
+          filter: filterName,
+          dateRange: {
+            fromDate: currentStart,
+            toDate: currentEnd,
+          },
+          district: validatedQuery.district || "all",
+          totalCount,
+          services,
+        },
+        message: "Service-wise grievance count fetched successfully",
       });
     },
   );

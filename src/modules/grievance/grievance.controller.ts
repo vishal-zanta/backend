@@ -4780,7 +4780,9 @@ export class GrievanceController {
                   role: "System",
                 },
                 metadata: {
-                  description: `External department updated status from ${oldStatus} to ${latestStatus}`,
+                  ...timelineTemplates.STATUS_CHANGE(oldStatus, latestStatus),
+                  oldStatus,
+                  newStatus: latestStatus,
                 },
               });
             }

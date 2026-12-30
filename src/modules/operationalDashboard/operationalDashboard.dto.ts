@@ -82,6 +82,12 @@ export const citizenInteractionQuerySchema = grievanceManagementQuerySchema;
 
 export type CitizenInteractionQuery = z.infer<typeof citizenInteractionQuerySchema>;
 
+export const serviceWiseCountQuerySchema = grievanceManagementQuerySchema.extend({
+  district: optionalObjectIdOrAll,
+});
+
+export type ServiceWiseCountQuery = z.infer<typeof serviceWiseCountQuerySchema>;
+
 export const slaPerformanceQuerySchema = grievanceManagementQuerySchema.extend({
   department: z
     .string()

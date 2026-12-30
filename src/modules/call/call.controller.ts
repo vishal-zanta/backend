@@ -9,8 +9,77 @@ import { ExternalGrievance } from '../externalGrievance/externalGrievance.model.
 import { buildPagination } from '../../utils/helpers.js';
 import mongoose from 'mongoose';
 import moment from 'moment';
-import { cceScorecardQuerySchema } from './call.dto.js';
+import {
+  cceScorecardQuerySchema,
+  callStatsQuerySchema,
+  CallStatsQuery,
+  getCallsQuerySchema,
+  resolveCallStatsDateRange,
+} from './call.dto.js';
 import { extractLast10Digits, resolveCitizenNamesByMobiles } from '../citizen/citizenLookup.helper.js';
+
+/**
+ * Builds the RBAC agent filter shared by call logs and call stats so CCE, Supervisor, and Admin see the same call scope.
+ */
+async function buildCallRbacQuery(req: Request): Promise<Record<string, any>> {
+  const userRoles = (req as any).user?.roles || [];
+  const rawUserId = (req as any).user?._id || (req as any).user?.id;
+  const userObjectId =
+    rawUserId && mongoose.Types.ObjectId.isValid(String(rawUserId))
+      ? new mongoose.Types.ObjectId(String(rawUserId))
+      : rawUserId;
+
+  const isAdmin = userRoles.some((r: any) => r.level === 'Admin');
+  const isSupervisor = userRoles.some((r: any) => r.level === 'Supervisor');
+
+  if (isAdmin) {
+    return {};
+  }
+
+  if (isSupervisor) {
+    const cces = await User.find({ supervisor: userObjectId }).select('_id');
+    const cceIds = cces.map((cce) => cce._id);
+    return { agent: { $in: [...cceIds, userObjectId] } };
+  }
+
+  // CCE and fallback roles only see their own calls
+  return { agent: userObjectId };
+}
+
+/**
+ * Builds the shared MongoDB filter query for both call logs and call stats.
+ */
+async function buildCallFilterQuery(req: Request, validatedQuery: CallStatsQuery) {
+  const { startDate, endDate, filterName } = resolveCallStatsDateRange(validatedQuery);
+  const query: Record<string, any> = await buildCallRbacQuery(req);
+
+  if (startDate || endDate) {
+    const createdAtRange: Record<string, Date> = {};
+    if (startDate) createdAtRange.$gte = startDate;
+    if (endDate) createdAtRange.$lte = endDate;
+    query.createdAt = createdAtRange;
+  }
+  if (validatedQuery.callType !== 'All') {
+    query.callType = validatedQuery.callType;
+  }
+  if (validatedQuery.status) {
+    query.status = validatedQuery.status;
+  }
+  if (validatedQuery.evidenceTagged !== undefined) {
+    query.evidenceTagged = validatedQuery.evidenceTagged === 'true';
+  }
+  if (validatedQuery.search) {
+    const escapedSearch = validatedQuery.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const searchRegex = new RegExp(escapedSearch, 'i');
+    query.$or = [
+      { callId: searchRegex },
+      { complaintIdString: searchRegex },
+      { citizenMobile: searchRegex },
+    ];
+  }
+
+  return { query, startDate, endDate, filterName };
+}
 
 export class CallController {
   
@@ -21,53 +90,11 @@ export class CallController {
    * CCE: their own calls
    */
   static getCalls = asyncHandler(async (req: Request, res: Response) => {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 10;
+    const validatedQuery = getCallsQuerySchema.parse(req.query);
+    const { page, limit } = validatedQuery;
     const skip = (page - 1) * limit;
 
-    const userRoles = (req as any).user?.roles || [];
-    const userId = (req as any).user?._id || (req as any).user?.id;
-    
-    const isAdmin = userRoles.some((r: any) => r.level === 'Admin');
-    const isSupervisor = userRoles.some((r: any) => r.level === 'Supervisor');
-    const isCCE = userRoles.some((r: any) => r.level === 'CCE');
-
-    const query: any = {};
-
-    if (!isAdmin) {
-      if (isSupervisor) {
-        // Find all CCEs managed by this supervisor
-        const cces = await User.find({ supervisor: userId }).select('_id');
-        const cceIds = cces.map(cce => cce._id);
-        // Include supervisor's own calls if any, and their CCEs' calls
-        query.agent = { $in: [...cceIds, userId] };
-      } else if (isCCE) {
-        // Only own calls
-        query.agent = userId;
-      } else {
-        // Fallback for other roles: only see own
-        query.agent = userId;
-      }
-    }
-
-    // Apply filters
-    if (req.query.status) {
-      query.status = req.query.status;
-    }
-    if (req.query.callType) {
-      query.callType = req.query.callType;
-    }
-    if (req.query.evidenceTagged) {
-      query.evidenceTagged = req.query.evidenceTagged === 'true';
-    }
-    if (req.query.search) {
-      const searchRegex = new RegExp(req.query.search as string, 'i');
-      query.$or = [
-        { callId: searchRegex },
-        { complaintIdString: searchRegex },
-        { citizenMobile: searchRegex }
-      ];
-    }
+    const { query } = await buildCallFilterQuery(req, validatedQuery);
 
     const totalCount = await Call.countDocuments(query);
     const pagination = buildPagination({ page, limit, totalCount });
@@ -105,6 +132,123 @@ export class CallController {
         pagination
       },
       message: 'Calls fetched successfully'
+    });
+  });
+
+  /**
+   * Get call statistics (total calls, evidence tags, missed calls, avg call time in seconds)
+   * Scoped by RBAC (CCE sees own calls, Supervisor sees team calls, Admin sees all)
+   */
+  static getCallStats = asyncHandler(async (req: Request, res: Response) => {
+    const validatedQuery = callStatsQuerySchema.parse(req.query);
+    const { query: match, startDate, endDate, filterName } = await buildCallFilterQuery(
+      req,
+      validatedQuery
+    );
+
+    const rows = await Call.aggregate([
+      { $match: match },
+      {
+        $addFields: {
+          parsedDuration: {
+            $cond: [
+              { $gt: [{ $ifNull: ['$durationSeconds', 0] }, 0] },
+              '$durationSeconds',
+              {
+                $cond: [
+                  {
+                    $and: [
+                      { $eq: [{ $type: '$duration' }, 'string'] },
+                      { $regexMatch: { input: '$duration', regex: /^[0-9]+s?$/ } },
+                    ],
+                  },
+                  {
+                    $toInt: {
+                      $arrayElemAt: [{ $split: ['$duration', 's'] }, 0],
+                    },
+                  },
+                  0,
+                ],
+              },
+            ],
+          },
+          isDroppedOrTransferredOrRejected: {
+            $or: [
+              { $in: ['$status', ['Dropped', 'Transferred', 'Rejected']] },
+              { $regexMatch: { input: { $ifNull: ['$disposition', ''] }, regex: /drop|transfer|reject/i } },
+            ],
+          },
+        },
+      },
+      {
+        $addFields: {
+          isMissed: {
+            $cond: [
+              {
+                $and: [
+                  { $eq: ['$isDroppedOrTransferredOrRejected', false] },
+                  {
+                    $or: [
+                      { $eq: ['$status', 'Missed'] },
+                      { $regexMatch: { input: { $ifNull: ['$disposition', ''] }, regex: /miss/i } },
+                      {
+                        $and: [
+                          { $eq: ['$parsedDuration', 0] },
+                          { $regexMatch: { input: { $ifNull: ['$disposition', ''] }, regex: /ring/i } },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalCalls: { $sum: 1 },
+          evidenceTags: {
+            $sum: { $cond: [{ $eq: ['$evidenceTagged', true] }, 1, 0] },
+          },
+          missedCalls: { $sum: '$isMissed' },
+          totalDurationSeconds: {
+            $sum: {
+              $cond: [{ $gt: ['$parsedDuration', 0] }, '$parsedDuration', 0],
+            },
+          },
+          durationCallCount: {
+            $sum: {
+              $cond: [{ $gt: ['$parsedDuration', 0] }, 1, 0],
+            },
+          },
+        },
+      },
+    ]);
+
+    const stat = rows[0] || {};
+    const totalCalls = stat.totalCalls || 0;
+    const evidenceTags = stat.evidenceTags || 0;
+    const missedCalls = stat.missedCalls || 0;
+    const durationCallCount = stat.durationCallCount || 0;
+    const avgCallTimeSeconds =
+      durationCallCount > 0 ? Math.round((stat.totalDurationSeconds || 0) / durationCallCount) : 0;
+
+    return new ApiResponse({
+      res,
+      status: 200,
+      data: {
+        filter: filterName,
+        dateRange: startDate || endDate ? { startDate: startDate || null, endDate: endDate || null } : null,
+        totalCalls,
+        evidenceTags,
+        missedCalls,
+        avgCallTimeSeconds,
+      },
+      message: 'Call statistics fetched successfully',
     });
   });
 

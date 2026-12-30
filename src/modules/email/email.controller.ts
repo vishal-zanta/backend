@@ -1,9 +1,30 @@
 import { Request, Response } from 'express';
+import mongoose from 'mongoose';
 import { asyncHandler } from '../../middlewares/asyncHandler.js';
 import ApiResponse from '../../utils/apiResponse.js';
 import { ApiError } from '../../middlewares/errorHandler.js';
 import { Email } from './email.model.js';
 import { buildPagination } from '../../utils/helpers.js';
+
+/**
+ * Returns the authenticated user's ObjectId when email access must be scoped to CCE-assigned emails.
+ */
+function getCceScopedUserId(req: Request): mongoose.Types.ObjectId | null {
+  const userRoles = (req as any).user?.roles || [];
+  const isCCE = userRoles.some((r: any) => r.level === "CCE");
+  const isAdminOrSupervisor = userRoles.some((r: any) => ["Admin", "Supervisor"].includes(r.level));
+
+  if (!isCCE || isAdminOrSupervisor) {
+    return null;
+  }
+
+  const rawUserId = (req as any).user?.id || (req as any).user?._id;
+  if (!rawUserId || !mongoose.Types.ObjectId.isValid(String(rawUserId))) {
+    return null;
+  }
+
+  return new mongoose.Types.ObjectId(String(rawUserId));
+}
 
 export class EmailController {
   
@@ -60,12 +81,9 @@ export class EmailController {
     const query: any = {};
 
     // CCE users can only see emails assigned to them; Admin/Supervisor see all
-    const userRoles = (req as any).user?.roles || [];
-    const isCCE = userRoles.some((r: any) => r.level === "CCE");
-    const isAdmin = userRoles.some((r: any) => ["Admin"].includes(r.level));
-
-    if (isCCE && !isAdmin) {
-      query.assignTo = (req as any).user?.id || (req as any).user?._id;
+    const cceUserId = getCceScopedUserId(req);
+    if (cceUserId) {
+      query.assignTo = cceUserId;
     }
 
     if (req.query.status) {
@@ -83,11 +101,13 @@ export class EmailController {
     }
 
     if (req.query.search) {
-      const searchRegex = new RegExp(req.query.search as string, 'i');
+      const escapedSearch = String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const searchRegex = new RegExp(escapedSearch, 'i');
       query.$or = [
         { emailId: searchRegex },
         { fromName: searchRegex },
-        { fromEmail: searchRegex }
+        { fromEmail: searchRegex },
+        { subject: searchRegex }
       ];
     }
 
@@ -130,14 +150,25 @@ export class EmailController {
    * Get email statistics (count per status + total)
    */
   static getEmailStats = asyncHandler(async (req: Request, res: Response) => {
-    const stats = await Email.aggregate([
-      {
-        $group: {
-          _id: "$status",
-          count: { $sum: 1 }
+    const pipeline: mongoose.PipelineStage[] = [];
+    const cceUserId = getCceScopedUserId(req);
+
+    if (cceUserId) {
+      pipeline.push({
+        $match: {
+          assignTo: cceUserId
         }
+      });
+    }
+
+    pipeline.push({
+      $group: {
+        _id: "$status",
+        count: { $sum: 1 }
       }
-    ]);
+    });
+
+    const stats = await Email.aggregate(pipeline);
 
     const counts: Record<string, number> = {
       total: 0,

@@ -53,4 +53,12 @@ router.get(
   OperationalDashboardController.getPerformanceDashboard,
 );
 
+// Get service-wise grievance count with date filter and single-select district filter
+router.get(
+  "/service-wise-count",
+  authProtect,
+  checkPermission(["OPERATIONAL_DASHBOARD", "ADMIN_DASHBOARD", "CCE_DASHBOARD"]),
+  OperationalDashboardController.getServiceWiseCount,
+);
+
 export default router;

@@ -61,6 +61,7 @@ export const syncPendingExternalGrievances = async (): Promise<{
         },
         metadata: {
           description: `Grievance successfully synced with external department platform (${grievance.departmentCode}). External Complaint ID: ${result.complaintId}`,
+          status: grievance.status,
           internalId: grievance.internalId,
           externalComplaintId: result.complaintId,
           syncStatus: "SYNCED"

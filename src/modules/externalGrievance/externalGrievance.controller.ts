@@ -104,6 +104,7 @@ export class ExternalGrievanceController {
       },
       metadata: {
         ...timelineTemplates.COMPLAINT_REGISTERED(internalId || grievance._id.toString(), (req as any).citizen ? "Citizen" : "System"),
+        status: grievance.status,
         internalId,
         externalComplaintId,
         syncStatus: apiSyncStatus,
@@ -250,7 +251,9 @@ export class ExternalGrievanceController {
                 role: "System"
               },
               metadata: {
-                description: `External department updated status from ${oldStatus} to ${latestStatus}`
+                ...timelineTemplates.STATUS_CHANGE(oldStatus, latestStatus),
+                oldStatus,
+                newStatus: latestStatus
               }
             });
           }

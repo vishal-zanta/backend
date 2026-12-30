@@ -11,6 +11,9 @@ router.use(authProtect);
 // Get paginated call history with RBAC
 router.get('/', CallController.getCalls);
 
+// Get call stats (total calls, evidence tags, missed calls, avg call time in seconds)
+router.get('/stats', CallController.getCallStats);
+
 // Get CCE scorecard counts (Today vs Yesterday, This Week vs Last Week)
 router.get('/scorecard', CallController.getCceScorecardCounts);
 
